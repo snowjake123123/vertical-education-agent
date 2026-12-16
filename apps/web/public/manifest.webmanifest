@@ -1,0 +1,17 @@
+{
+  "name": "启明教育 · 经营工作台",
+  "short_name": "启明教育",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f6f8fc",
+  "theme_color": "#2563eb",
+  "description": "对话式招生、教学、财务与家校协同工作台",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,24 +1,43 @@
-# Compiled class file
-*.class
+# dependencies
+node_modules/
+.pnpm-store/
 
-# Log file
+# build output
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# runtime data / databases
+.data/
+*.pglite
+*.sqlite
+*.db
+
+# environment & credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+secrets/
+.credentials/
+
+# logs
 *.log
+logs/
 
-# BlueJ files
-*.ctxt
-
-# Mobile Tools for Java (J2ME)
-.mtj.tmp/
-
-# Package Files #
-*.jar
-*.war
-*.nar
-*.ear
-*.zip
+# local deployment artifacts
 *.tar.gz
-*.rar
+.trae-deploy/
+trae-deploy.*
 
-# virtual machine crash logs, see http://www.java.com/en/download/help/error_hotspot.xml
-hs_err_pid*
-replay_pid*
+# editor / OS
+.DS_Store
+.idea/
+.vscode/
+
+# uploaded reference files and local screenshots
+.attachments/
+.screenshots/

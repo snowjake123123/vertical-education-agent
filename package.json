@@ -1,0 +1,20 @@
+{
+  "name": "vertical-agent",
+  "private": true,
+  "version": "0.1.0",
+  "description": "教育垂直领域对话式业务 Agent（MVP）",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @va/api --filter @va/web dev",
+    "dev:api": "pnpm -F @va/api dev",
+    "dev:web": "pnpm -F @va/web dev",
+    "build": "pnpm -F @va/web build && pnpm -F @va/api typecheck",
+    "start": "pnpm -F @va/api start",
+    "db:reset": "pnpm -F @va/api db:reset",
+    "db:seed": "pnpm -F @va/api db:seed",
+    "test": "pnpm -F @va/api test",
+    "demo:check": "pnpm -F @va/api demo:check"
+  },
+  "engines": {
+    "node": ">=20.11"
+  }
+}
