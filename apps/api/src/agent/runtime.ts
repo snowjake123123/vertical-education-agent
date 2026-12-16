@@ -356,6 +356,7 @@ async function runRuleTurn(input: AgentTurnInput, ctx: StoredContext, mode: 'rul
     text: input.text,
     auth: input.auth,
     draft: ctx.draft,
+    lastResultRef: ctx.lastResultRef,
     taskIdHint:
       input.session.task_id ??
       (ctx.lastResultRef?.tool === 'task.list' ? (ctx.lastResultRef.ids?.[0] ?? null) : null),
