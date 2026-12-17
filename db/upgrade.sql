@@ -21,3 +21,22 @@ create table if not exists webhook_echo_log (
 );
 
 insert into schema_migration (version) values ('0005_group_pricing_open_platform') on conflict do nothing;
+
+-- ===========================================================================
+-- B1 九个 P0 闭环
+-- ===========================================================================
+alter table trial drop constraint if exists trial_status_ck;
+alter table trial add constraint trial_status_ck
+  check (status in ('booked', 'confirmed', 'attended', 'no_show', 'cancelled', 'converted'));
+
+alter table enrollment_order add column if not exists contract_id uuid references student_contract(id) on delete set null;
+alter table student_contract add column if not exists order_id uuid references enrollment_order(id) on delete set null;
+alter table student_contract add column if not exists source text;
+create index if not exists student_contract_order_idx on student_contract (order_id);
+
+insert into schema_migration (version) values ('0006_b1_p0_closure') on conflict do nothing;
+
+alter table approval_request add column if not exists note text;
+alter table approval_request drop constraint if exists approval_type_ck;
+alter table approval_request add constraint approval_type_ck
+  check (rtype in ('refund', 'discount', 'transfer', 'price_adjust'));

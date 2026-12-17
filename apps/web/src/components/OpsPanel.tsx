@@ -52,6 +52,7 @@ export default function OpsPanel({
       plans: () => api.opsGet('plans'),
       chargeItems: () => api.opsGet('charge-items'),
       contractTemplates: () => api.opsGet('contract-templates'),
+      contracts: () => api.opsGet('contracts'),
       orders: () => api.opsGet('orders'),
       refunds: () => api.opsGet('refunds'),
       receipts: () => api.opsGet('receipts'),
@@ -453,7 +454,88 @@ export default function OpsPanel({
                 <Table cols={['作业', '班级', '提交', '批改', '状态']} rows={(data.homework?.items ?? []).map((h: any) => [h.title, h.class_name, `${h.submitted}/${h.student_count}`, h.graded, h.status])} />
                 <div className="mt-3">
                   <div className="mb-1 text-[10.5px] text-slate-400">提交记录</div>
-                  <Table cols={['学员', '作业', '状态', '得分', '评语']} rows={(data.homework?.submissions ?? []).slice(0, 8).map((s: any) => [s.student_name, s.homework_id.slice(-4), s.status, s.score ?? '—', s.feedback ?? '—'])} />
+                  <Table cols={['学员', '作业', '状态', '得分', '评语', '操作']} rows={(data.homework?.submissions ?? []).slice(0, 8).map((s: any) => [
+                    s.student_name,
+                    s.homework_id.slice(-4),
+                    s.status,
+                    s.score ?? '—',
+                    s.feedback ?? '—',
+                    s.status !== 'graded' ? (
+                      <button
+                        key="g"
+                        type="button"
+                        className="text-[10.5px] text-brand-600"
+                        disabled={!canAcademic}
+                        onClick={() => {
+                          const score = Number(window.prompt('得分（0-100）', '90'));
+                          if (!Number.isFinite(score) || score < 0 || score > 100) return notify('error', '请输入 0-100 的分数');
+                          const feedback = window.prompt('评语', '完成认真，继续保持');
+                          if (feedback === null) return;
+                          void act(() => api.opsPost(`homework/${s.homework_id}/grade`, { studentId: s.student_id, score, feedback }), '批改已回写，家长端可见');
+                        }}
+                      >批改</button>
+                    ) : '已批改',
+                  ])} />
+                </div>
+              </Section>
+
+              <Section title="合同管理" hint="创建草稿 → 机构/家长签署；线上签名留痕，CA 签章为外部依赖">
+                <div className="mb-3 grid gap-2 sm:grid-cols-5">
+                  <select className="field !py-1.5 !text-[11px]" value={form.ctStudent ?? ''} onChange={(e) => setForm({ ...form, ctStudent: e.target.value })}>
+                    <option value="">选择学员</option>
+                    {(data.students?.items ?? []).map((s: any) => (
+                      <option key={s.id} value={s.id}>{s.name}</option>
+                    ))}
+                  </select>
+                  <input className="field !py-1.5 !text-[11px]" placeholder="合同标题" value={form.ctTitle ?? ''} onChange={(e) => setForm({ ...form, ctTitle: e.target.value })} />
+                  <input className="field !py-1.5 !text-[11px]" placeholder="金额" value={form.ctAmount ?? ''} onChange={(e) => setForm({ ...form, ctAmount: e.target.value })} />
+                  <input className="field !py-1.5 !text-[11px]" placeholder="课时数" value={form.ctLessons ?? ''} onChange={(e) => setForm({ ...form, ctLessons: e.target.value })} />
+                  <button
+                    type="button"
+                    className="btn-primary !py-2 !text-[11px]"
+                    disabled={!form.ctStudent}
+                    onClick={() => act(() => api.opsPost('contracts', {
+                      studentId: form.ctStudent,
+                      title: form.ctTitle || undefined,
+                      totalAmount: Number(form.ctAmount || 0),
+                      totalLessons: Number(form.ctLessons || 0),
+                    }), '合同草稿已创建')}
+                  >创建合同</button>
+                </div>
+                <Table
+                  cols={['学员', '合同', '金额/课时', '状态', '签署', '操作']}
+                  rows={(data.contracts?.items ?? []).slice(0, 10).map((c: any) => [
+                    c.studentName,
+                    c.title,
+                    `${money(c.totalAmount)} / ${c.totalLessons}`,
+                    c.status,
+                    c.signedBy ?? '—',
+                    c.status === 'draft' ? (
+                      <button key="s" type="button" className="text-[10.5px] text-brand-600"
+                        onClick={() => act(() => api.opsPost(`contracts/${c.id}/sign`, {}), '合同已签署')}
+                      >机构签署</button>
+                    ) : '—',
+                  ])}
+                />
+
+                <div className="mt-3">
+                  <div className="mb-1 text-[10.5px] text-slate-400">两级审批</div>
+                  <Table
+                    cols={['类型', '状态', '金额/说明', '操作']}
+                    rows={(data.approvals?.items ?? []).filter((a: any) => ['pending_campus', 'pending_group'].includes(a.status)).slice(0, 8).map((a: any) => [
+                      a.rtype,
+                      a.status === 'pending_campus' ? '待校区审批' : '待集团终审',
+                      a.payload?.amount ? money(a.payload.amount) : (a.payload?.toClassGroupId ? '转班' : '—'),
+                      <span key="ops" className="flex gap-2">
+                        <button type="button" className="text-[10.5px] text-emerald-600"
+                          onClick={() => act(() => api.opsPost(`approvals/${a.id}/decide`, { approve: true }), a.status === 'pending_campus' ? '一级审批通过，已提交集团' : '集团终审通过，已生效')}
+                        >通过</button>
+                        <button type="button" className="text-[10.5px] text-rose-500"
+                          onClick={() => act(() => api.opsPost(`approvals/${a.id}/decide`, { approve: false }), '已驳回')}
+                        >驳回</button>
+                      </span>,
+                    ])}
+                  />
                 </div>
               </Section>
 

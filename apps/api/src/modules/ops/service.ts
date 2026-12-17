@@ -80,7 +80,12 @@ export async function registerCampaign(input: {
 }) {
   const campaign = await publicCampaign(input.slug);
   if (!campaign) throw new NotFoundError('活动不存在或已结束');
-  if (campaign.joined >= campaign.quota) throw new ConflictError('活动名额已满');
+  if (Number(campaign.joined) >= Number(campaign.quota)) throw new ConflictError('活动名额已满');
+  const campusId =
+    campaign.campus_id ??
+    (await query<any>(`select id from campus where org_id=$1 order by created_at limit 1`, [campaign.org_id]))[0]?.id ??
+    null;
+  if (!campusId) throw new ConflictError('活动未绑定校区，请先在活动中选择校区');
 
   const referral = input.ref
     ? (
@@ -122,7 +127,7 @@ export async function registerCampaign(input: {
        returning id`,
       [
         campaign.org_id,
-        campaign.campus_id,
+        campusId,
         input.name,
         input.phone,
         input.grade ?? null,
@@ -136,7 +141,11 @@ export async function registerCampaign(input: {
     if (referral) {
       await tx.query(`update referral set invitee_lead_id=$1, status='registered' where id=$2`, [id, referral.id]);
     }
-    await tx.query(`update campaign set joined = joined + 1 where id=$1`, [campaign.id]);
+    const claimed = await tx.query<any>(
+      `update campaign set joined = joined + 1 where id=$1 and joined < quota returning joined`,
+      [campaign.id],
+    );
+    if (!claimed[0]) throw new ConflictError('活动名额已满');
     await tx.query(
       `insert into wechat_notify_log (org_id, user_id, template, payload, status)
        values ($1,null,'campaign_registered',$2,'simulated')`,

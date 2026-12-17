@@ -426,6 +426,21 @@ export default function ParentPortal() {
                       {c.start_date} ~ {c.end_date} · {c.total_lessons} 课时 · {money(c.total_amount)}
                     </div>
                     {c.signed_by ? <div className="mt-0.5 text-[10px] text-slate-400">签署人：{c.signed_by}</div> : null}
+                    {c.status === 'draft' ? (
+                      <button
+                        type="button"
+                        className="mt-2 rounded-lg bg-brand-600 px-3 py-1.5 text-[10.5px] text-white"
+                        onClick={async () => {
+                          if (!window.confirm(`确认签署《${c.title}》？线上签署将留痕记录签署人。`)) return;
+                          try {
+                            await api.parentPost(`contracts/${c.id}/sign`, {});
+                            await load();
+                          } catch (err) {
+                            setError((err as Error).message);
+                          }
+                        }}
+                      >签署合同</button>
+                    ) : null}
                   </div>
                 ))}
                 {!data?.contracts.length ? <Empty text="暂无合同" /> : null}

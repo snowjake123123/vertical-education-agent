@@ -23,6 +23,7 @@ import {
   PUBLIC_BASE_URL,
 } from './service';
 import { registerExtendedOpsRoutes } from './extended';
+import { registerClosureRoutes } from './closure';
 import { EVENT_CATALOG, dispatchEvent, retryDelivery, retryDueDeliveries } from '../push/webhook';
 
 function guard(auth: AuthContext, code: string) {
@@ -81,6 +82,23 @@ const CAMPAIGN_TEMPLATES: Record<string, { headline: string; bullets: string[]; 
 };
 
 export function registerOpsRoutes(app: FastifyInstance) {
+  // /api/ops/* 是经营/教务接口：家长（scope=self）只能走 /api/parent/*
+  app.addHook('onRequest', async (req) => {
+    const url = req.raw.url ?? '';
+    if (!url.startsWith('/api/ops/')) return;
+    const raw = req.headers.authorization;
+    if (!raw || !raw.startsWith('Bearer ')) return;
+    let payload: { scope?: string } | null = null;
+    try {
+      payload = app.jwt.verify(raw.slice(7)) as { scope?: string };
+    } catch {
+      return; // 交给 authenticate 返回 401
+    }
+    if (payload?.scope === 'self') {
+      throw new ForbiddenError('SCOPE_DENIED', '家长账号只能访问本人子女的家长端接口，经营数据接口已隔离');
+    }
+  });
+
   // ============================================================ 公开落地页
   app.get('/api/public/campaigns/:slug', async (req) => {
     const { slug } = z.object({ slug: z.string().min(1).max(80) }).parse(req.params);
@@ -593,6 +611,13 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
       .parse(req.body ?? {});
     const tpl = CAMPAIGN_TEMPLATES[body.templateKey];
     const slug = body.slug ?? `camp-${crypto.randomBytes(4).toString('hex')}`;
+    // 集团管理员没有 campusIds，必须落到一个真实校区，否则公开报名会因 campus_id 为空 500
+    const campusId =
+      body.campusId ??
+      req.auth.campusIds[0] ??
+      (await query<any>(`select id from campus where org_id=$1 order by created_at limit 1`, [req.auth.orgId]))[0]?.id ??
+      null;
+    if (!campusId) throw new ConflictError('机构下还没有校区，无法创建活动');
     const rows = await query<{ id: string; slug: string }>(
       `insert into campaign (org_id, campus_id, name, slug, template_key, campaign_type, course_id,
          price, original_price, quota, starts_at, ends_at, status, settings, created_by)
@@ -600,7 +625,7 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
        returning id, slug`,
       [
         req.auth.orgId,
-        body.campusId ?? req.auth.campusIds[0] ?? null,
+        body.campusId ?? req.auth.campusIds[0] ?? campusId,
         body.name,
         slug,
         body.templateKey,
@@ -1480,4 +1505,5 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
   });
 
   registerExtendedOpsRoutes(app);
+  registerClosureRoutes(app);
 }

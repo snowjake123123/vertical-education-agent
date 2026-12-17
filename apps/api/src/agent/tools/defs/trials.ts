@@ -157,7 +157,7 @@ const list: ToolDefinition = {
   input: z.object({
     dateFrom: z.string().datetime({ offset: true }).optional(),
     dateTo: z.string().datetime({ offset: true }).optional(),
-    status: z.enum(['booked', 'attended', 'no_show', 'cancelled', 'converted']).optional(),
+    status: z.enum(['booked', 'confirmed', 'attended', 'no_show', 'cancelled', 'converted']).optional(),
     mineOnly: z.boolean().optional(),
     studentName: z.string().max(30).optional(),
   }),
@@ -246,7 +246,50 @@ const invite: ToolDefinition = {
   },
 };
 
-export const trialTools: ToolDefinition[] = [create, list, record, invite];
+const convert: ToolDefinition = {
+  name: 'trial.convert',
+  description: '把试听（待试听/已确认/已到访）转为正式学员，创建学员、课时、账单和合同。用户说转学员、报名、成交时使用。',
+  input: z.object({
+    trialId: z.string().uuid().optional(),
+    studentName: z.string().max(30).optional(),
+    classGroupId: z.string().uuid().optional(),
+    planId: z.string().uuid().optional(),
+  }),
+  permission: 'student:create',
+  resource: 'student',
+  risk: 'low',
+  allowedScopes: ['org', 'campus', 'own'],
+  async handler(ctx, args) {
+    let trialId = args.trialId;
+    if (!trialId && args.studentName) {
+      const found = await findTrialsByName(ctx.tx, ctx.auth, args.studentName, 5);
+      trialId = found[0]?.id;
+    }
+    if (!trialId) throw new ToolError('VALIDATION_FAILED', '请提供要转学员的试听记录或学员姓名');
+    const { convertTrial } = await import('../../../modules/ops/closure');
+    let res: Awaited<ReturnType<typeof convertTrial>>;
+    try {
+      res = await convertTrial(ctx.auth, trialId, { classGroupId: args.classGroupId, planId: args.planId });
+    } catch (err) {
+      throw new ToolError('CONFLICT', (err as Error).message);
+    }
+    return outcome(
+      res.replayed
+        ? `${res.studentName}已是从该试听转来的学员，无需重复创建。`
+        : `已把${res.studentName}转为正式学员：创建${res.lessons}课时、账单 ¥${res.amount}、合同（待签署），并回写试听状态为已转化。`,
+      [],
+      'student',
+      [t('student', res.replayed ? 0 : 1, 'write'), t('trial', 1, 'write'), t('finance_bill', res.replayed ? 0 : 1, 'write')],
+      {
+        resourceId: res.studentId,
+        after: { ...res },
+        result: { ...res },
+      },
+    );
+  },
+};
+
+export const trialTools: ToolDefinition[] = [create, list, record, invite, convert];
 
 export async function resolveTrialByName(auth: Parameters<typeof findTrialsByName>[1], name: string) {
   const { plain } = await import('../../../db/client');

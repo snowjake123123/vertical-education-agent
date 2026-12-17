@@ -284,6 +284,14 @@ describe('财务链：订单、折扣、退费审批、收据', () => {
     expect(order.statusCode).toBe(200);
     expect(Number(order.json().final_amount)).toBe(6120);
     const billId = order.json().billId;
+    // 先真实收款，未收款账单不允许退费
+    await query(
+      `insert into payment (org_id, student_id, bill_id, direction, amount, method, note)
+       values ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000001102',$1,'receipt',6120,'wechat','测试收款')`,
+      [billId],
+    );
+    await query(`update finance_bill set amount_paid=6120, status='paid' where id=$1`, [billId]);
+    await query(`update enrollment_order set paid_amount=6120, status='paid' where bill_id=$1`, [billId]);
 
     const refund = await req(auth, 'POST', '/api/ops/refunds', { studentId: '00000000-0000-0000-0000-000000001102', billId, amount: 500, reason: '测试退费' });
     expect(refund.statusCode).toBe(200);
