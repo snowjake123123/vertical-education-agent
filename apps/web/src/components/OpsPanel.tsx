@@ -63,6 +63,8 @@ export default function OpsPanel({
       assessments: () => api.opsGet('assessments'),
       approvals: () => api.opsGet('approvals'),
       makeupBoard: () => api.opsGet('makeup/schedule-board'),
+      textbooks: () => api.opsGet('textbooks'),
+      shopOrders: () => api.opsGet('shop/orders'),
       leaves: () => api.opsGet('leaves'),
       messages: () => api.opsGet('messages'),
       payroll: () => api.opsGet('payroll'),
@@ -562,6 +564,53 @@ export default function OpsPanel({
                           void act(() => api.opsPost(`makeup/${m.id}/schedule`, { scheduledAt: parsed.toISOString(), room }), '补课已排期');
                         }}
                       >排期</button>
+                    ) : '—',
+                  ])}
+                />
+              </Section>
+
+              <Section title="教材库存" hint="入库/采购成本计入当月机构毛利">
+                <Table
+                  cols={['教材', 'SKU', '库存', '成本', '售价', '操作']}
+                  rows={(data.textbooks?.items ?? []).map((t: any) => [
+                    t.name,
+                    t.sku,
+                    t.stock,
+                    money(t.unit_cost),
+                    money(t.price),
+                    canFinance ? (
+                      <button
+                        key="p"
+                        type="button"
+                        className="text-[10.5px] text-brand-600"
+                        onClick={() => {
+                          const qty = Number(window.prompt('采购数量', '20'));
+                          if (!Number.isFinite(qty) || qty <= 0) return notify('error', '请输入有效数量');
+                          const unitCost = Number(window.prompt('采购单价（元）', String(t.unit_cost || 10)));
+                          if (!Number.isFinite(unitCost) || unitCost < 0) return notify('error', '请输入有效单价');
+                          void act(() => api.opsPost(`textbooks/${t.id}/purchase`, { qty, unitCost, supplier: '线下采购' }), '采购已入库并计入毛利');
+                        }}
+                      >采购</button>
+                    ) : '—',
+                  ])}
+                />
+                <p className="mt-2 text-[10.5px] text-slate-400">{data.textbooks?.boundary ?? '教材库存为本地台账'}</p>
+              </Section>
+
+              <Section title="商城订单 / 选座" hint="下单 → sandbox 支付 → 核销；座位冲突拦截">
+                <Table
+                  cols={['学员', '商品', '场次', '座位', '金额', '状态', '操作']}
+                  rows={(data.shopOrders?.items ?? []).slice(0, 10).map((o: any) => [
+                    o.student_name,
+                    o.item_name,
+                    o.session_title ?? '—',
+                    o.seat_no ?? '—',
+                    money(o.amount),
+                    o.status,
+                    o.status === 'pending' && canFinance ? (
+                      <button key="pay" type="button" className="text-[10.5px] text-brand-600" onClick={() => act(() => api.opsPost(`shop/orders/${o.id}/pay`, {}), '已标记支付（sandbox）')}>支付</button>
+                    ) : o.status === 'paid' && canFinance ? (
+                      <button key="v" type="button" className="text-[10.5px] text-emerald-600" onClick={() => act(() => api.opsPost(`shop/orders/${o.id}/verify`, {}), '订单已核销')}>核销</button>
                     ) : '—',
                   ])}
                 />

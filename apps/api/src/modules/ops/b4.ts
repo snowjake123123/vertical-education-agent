@@ -183,7 +183,17 @@ export async function computeClassProfit(orgId: string, month: string) {
       margin: revenue ? Number((((revenue - cost) / revenue) * 100).toFixed(1)) : 0,
     };
   });
-  return { month, rate: round2(rate), items };
+  // 教材采购成本计入当月机构毛利（不摊到具体班级，单独列示）
+  const textbook = (
+    await query<any>(
+      `select coalesce(sum(total),0)::numeric as total from textbook_purchase
+       where org_id=$1 and to_char(purchased_at,'YYYY-MM')=$2`,
+      [orgId, month],
+    )
+  )[0];
+  const textbookCost = round2(Number(textbook?.total ?? 0));
+  const orgProfit = round2(items.reduce((n, i) => n + i.profit, 0) - textbookCost);
+  return { month, rate: round2(rate), textbookCost, orgProfit, items };
 }
 
 export function registerB4Routes(app: FastifyInstance) {

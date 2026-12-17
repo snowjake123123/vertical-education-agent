@@ -27,6 +27,7 @@ import { registerClosureRoutes } from './closure';
 import { registerB4Routes } from './b4';
 import { registerB5Routes } from './b5';
 import { registerB6Routes } from './b6';
+import { registerB7Routes } from './b7';
 import { EVENT_CATALOG, dispatchEvent, retryDelivery, retryDueDeliveries } from '../push/webhook';
 
 function guard(auth: AuthContext, code: string) {
@@ -1701,4 +1702,5 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
   registerB4Routes(app);
   registerB5Routes(app);
   registerB6Routes(app);
+  registerB7Routes(app);
 }

@@ -231,3 +231,151 @@ create table if not exists reminder_run (
 );
 
 insert into schema_migration (version) values ('0009_b6_billing') on conflict do nothing;
+
+-- ===========================================================================
+-- B7 教学与物资
+-- ===========================================================================
+alter table arrival_event drop constraint if exists arrival_source_ck;
+alter table arrival_event add constraint arrival_source_ck check (source in ('self', 'qr', 'face', 'gate'));
+
+-- 拍照/人脸点名：识别结果先落记录，老师确认后才写入考勤（算法为外部依赖）
+create table if not exists attendance_photo (
+  id          uuid primary key default gen_random_uuid(),
+  org_id      uuid not null references org(id) on delete cascade,
+  schedule_id uuid not null references class_schedule(id) on delete cascade,
+  student_id  uuid references student(id) on delete set null,
+  method      text not null default 'photo' constraint attendance_photo_method_ck check (method in ('photo', 'face')),
+  confidence  numeric(5, 4),
+  provider    text not null default 'unconfigured',
+  status      text not null default 'pending' constraint attendance_photo_status_ck check (status in ('pending', 'confirmed', 'rejected')),
+  image_ref   text,
+  created_by  uuid references app_user(id) on delete set null,
+  created_at  timestamptz not null default now()
+);
+create index if not exists attendance_photo_schedule_idx on attendance_photo (org_id, schedule_id, status);
+
+-- 闸机设备与回调（签名校验 + event_id 幂等）
+create table if not exists gate_device (
+  id         uuid primary key default gen_random_uuid(),
+  org_id     uuid not null references org(id) on delete cascade,
+  device_id  text not null,
+  name       text not null,
+  secret     text not null,
+  status     text not null default 'active' constraint gate_device_status_ck check (status in ('active', 'disabled')),
+  created_at timestamptz not null default now(),
+  constraint gate_device_uq unique (org_id, device_id)
+);
+
+create table if not exists gate_event (
+  id          uuid primary key default gen_random_uuid(),
+  org_id      uuid not null references org(id) on delete cascade,
+  device_id   text not null,
+  event_id    text not null,
+  event       text not null,
+  student_id  uuid references student(id) on delete set null,
+  schedule_id uuid references class_schedule(id) on delete set null,
+  payload     jsonb not null default '{}'::jsonb,
+  status      text not null default 'accepted' constraint gate_event_status_ck check (status in ('accepted', 'duplicate', 'rejected')),
+  error       text,
+  created_at  timestamptz not null default now(),
+  constraint gate_event_uq unique (device_id, event_id)
+);
+
+-- 教材库存与采购
+create table if not exists textbook (
+  id         uuid primary key default gen_random_uuid(),
+  org_id     uuid not null references org(id) on delete cascade,
+  name       text not null,
+  sku        text not null,
+  stock      integer not null default 0 check (stock >= 0),
+  unit_cost  numeric(12, 2) not null default 0,
+  price      numeric(12, 2) not null default 0,
+  status     text not null default 'active' constraint textbook_status_ck check (status in ('active', 'disabled')),
+  updated_at timestamptz not null default now(),
+  created_at timestamptz not null default now(),
+  constraint textbook_org_sku_uq unique (org_id, sku)
+);
+
+create table if not exists textbook_purchase (
+  id          uuid primary key default gen_random_uuid(),
+  org_id      uuid not null references org(id) on delete cascade,
+  textbook_id uuid not null references textbook(id) on delete cascade,
+  qty         integer not null check (qty > 0),
+  unit_cost   numeric(12, 2) not null check (unit_cost >= 0),
+  total       numeric(12, 2) not null,
+  supplier    text,
+  purchased_at timestamptz not null default now(),
+  created_by  uuid references app_user(id) on delete set null
+);
+create index if not exists textbook_purchase_org_time_idx on textbook_purchase (org_id, purchased_at desc);
+
+-- 积分体系
+create table if not exists points_account (
+  student_id uuid primary key references student(id) on delete cascade,
+  org_id     uuid not null references org(id) on delete cascade,
+  balance    integer not null default 0 check (balance >= 0),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists points_txn (
+  id            uuid primary key default gen_random_uuid(),
+  org_id        uuid not null references org(id) on delete cascade,
+  student_id    uuid not null references student(id) on delete cascade,
+  direction     text not null constraint points_txn_direction_ck check (direction in ('earn', 'redeem')),
+  points        integer not null check (points > 0),
+  balance_after integer not null check (balance_after >= 0),
+  reason        text not null,
+  ref           text,
+  created_by    uuid references app_user(id) on delete set null,
+  created_at    timestamptz not null default now()
+);
+create index if not exists points_txn_student_idx on points_txn (org_id, student_id, created_at desc);
+
+-- 在线商城 / 选课 / 选座（支付通道为 sandbox）
+create table if not exists shop_item (
+  id          uuid primary key default gen_random_uuid(),
+  org_id      uuid not null references org(id) on delete cascade,
+  name        text not null,
+  kind        text not null default 'goods' constraint shop_item_kind_ck check (kind in ('course', 'goods', 'ticket')),
+  price       numeric(12, 2) not null check (price >= 0),
+  stock       integer not null default 0 check (stock >= 0),
+  description text,
+  status      text not null default 'active' constraint shop_item_status_ck check (status in ('active', 'disabled')),
+  created_at  timestamptz not null default now()
+);
+
+create table if not exists shop_session (
+  id         uuid primary key default gen_random_uuid(),
+  org_id     uuid not null references org(id) on delete cascade,
+  title      text not null,
+  start_at   timestamptz not null,
+  end_at     timestamptz,
+  room       text,
+  capacity   integer not null default 20 check (capacity > 0),
+  status     text not null default 'open' constraint shop_session_status_ck check (status in ('open', 'closed')),
+  created_at timestamptz not null default now()
+);
+
+create table if not exists shop_order (
+  id              uuid primary key default gen_random_uuid(),
+  org_id          uuid not null references org(id) on delete cascade,
+  student_id      uuid not null references student(id) on delete cascade,
+  item_id         uuid not null references shop_item(id) on delete restrict,
+  qty             integer not null default 1 check (qty > 0),
+  amount          numeric(12, 2) not null check (amount >= 0),
+  status          text not null default 'pending'
+                  constraint shop_order_status_ck check (status in ('pending', 'paid', 'verified', 'cancelled')),
+  channel         text not null default 'sandbox',
+  seat_session_id uuid references shop_session(id) on delete set null,
+  seat_no         integer,
+  refunded        boolean not null default false,
+  created_by      uuid references app_user(id) on delete set null,
+  created_at      timestamptz not null default now(),
+  paid_at         timestamptz,
+  verified_at     timestamptz
+);
+create index if not exists shop_order_org_time_idx on shop_order (org_id, created_at desc);
+create unique index if not exists shop_order_seat_uq on shop_order (seat_session_id, seat_no)
+  where seat_session_id is not null and seat_no is not null and status <> 'cancelled';
+
+insert into schema_migration (version) values ('0010_b7_teaching_supplies') on conflict do nothing;
