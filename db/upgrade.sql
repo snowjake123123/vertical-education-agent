@@ -142,3 +142,92 @@ update payment p set class_group_id = s.class_group_id
   from student s where p.student_id = s.id and p.class_group_id is null and s.class_group_id is not null;
 
 insert into schema_migration (version) values ('0008_b5_experience_ai') on conflict do nothing;
+
+-- ===========================================================================
+-- B6 收费增值
+-- ===========================================================================
+create table if not exists wallet (
+  id         uuid primary key default gen_random_uuid(),
+  org_id     uuid not null references org(id) on delete cascade,
+  student_id uuid not null references student(id) on delete cascade,
+  balance    numeric(12, 2) not null default 0 check (balance >= 0),
+  updated_at timestamptz not null default now(),
+  constraint wallet_student_uq unique (student_id)
+);
+
+create table if not exists wallet_txn (
+  id            uuid primary key default gen_random_uuid(),
+  org_id        uuid not null references org(id) on delete cascade,
+  wallet_id     uuid not null references wallet(id) on delete cascade,
+  student_id    uuid not null references student(id) on delete cascade,
+  direction     text not null constraint wallet_txn_direction_ck check (direction in ('credit', 'debit')),
+  type          text not null constraint wallet_txn_type_ck check (type in ('topup', 'bill', 'refund', 'adjust')),
+  amount        numeric(12, 2) not null check (amount > 0),
+  balance_after numeric(12, 2) not null,
+  bill_id       uuid references finance_bill(id) on delete set null,
+  payment_id    uuid references payment(id) on delete set null,
+  note          text,
+  created_by    uuid references app_user(id) on delete set null,
+  created_at    timestamptz not null default now()
+);
+create index if not exists wallet_txn_student_idx on wallet_txn (org_id, student_id, created_at desc);
+
+create table if not exists coupon (
+  id          uuid primary key default gen_random_uuid(),
+  org_id      uuid not null references org(id) on delete cascade,
+  code        text not null,
+  name        text not null,
+  kind        text not null constraint coupon_kind_ck check (kind in ('amount', 'percent')),
+  value       numeric(12, 2) not null check (value > 0),
+  min_amount  numeric(12, 2) not null default 0,
+  total       integer not null default 100 check (total >= 0),
+  issued      integer not null default 0,
+  used        integer not null default 0,
+  valid_from  date not null default current_date,
+  valid_to    date not null default (current_date + 90),
+  status      text not null default 'active' constraint coupon_status_ck check (status in ('active', 'disabled')),
+  created_by  uuid references app_user(id) on delete set null,
+  created_at  timestamptz not null default now(),
+  constraint coupon_org_code_uq unique (org_id, code)
+);
+
+create table if not exists coupon_issue (
+  id         uuid primary key default gen_random_uuid(),
+  org_id     uuid not null references org(id) on delete cascade,
+  coupon_id  uuid not null references coupon(id) on delete cascade,
+  student_id uuid not null references student(id) on delete cascade,
+  status     text not null default 'unused' constraint coupon_issue_status_ck check (status in ('unused', 'used', 'expired')),
+  bill_id    uuid references finance_bill(id) on delete set null,
+  used_at    timestamptz,
+  created_at timestamptz not null default now(),
+  constraint coupon_issue_uq unique (coupon_id, student_id)
+);
+create index if not exists coupon_issue_student_idx on coupon_issue (org_id, student_id, status);
+
+create table if not exists sms_log (
+  id         uuid primary key default gen_random_uuid(),
+  org_id     uuid not null references org(id) on delete cascade,
+  phone      text not null,
+  template   text not null,
+  content    text not null,
+  provider   text not null default 'unconfigured',
+  status     text not null default 'simulated'
+             constraint sms_log_status_ck check (status in ('simulated', 'sent', 'failed')),
+  error      text,
+  created_at timestamptz not null default now()
+);
+create index if not exists sms_log_org_time_idx on sms_log (org_id, created_at desc);
+
+create table if not exists reminder_run (
+  id         uuid primary key default gen_random_uuid(),
+  org_id     uuid not null references org(id) on delete cascade,
+  kind       text not null constraint reminder_run_kind_ck check (kind in ('class', 'arrears')),
+  sent       integer not null default 0,
+  skipped    integer not null default 0,
+  failed     integer not null default 0,
+  detail     jsonb not null default '[]'::jsonb,
+  created_by uuid references app_user(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+
+insert into schema_migration (version) values ('0009_b6_billing') on conflict do nothing;

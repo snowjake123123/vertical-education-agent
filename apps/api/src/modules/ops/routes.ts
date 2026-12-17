@@ -26,6 +26,7 @@ import { registerExtendedOpsRoutes } from './extended';
 import { registerClosureRoutes } from './closure';
 import { registerB4Routes } from './b4';
 import { registerB5Routes } from './b5';
+import { registerB6Routes } from './b6';
 import { EVENT_CATALOG, dispatchEvent, retryDelivery, retryDueDeliveries } from '../push/webhook';
 
 function guard(auth: AuthContext, code: string) {
@@ -283,6 +284,7 @@ export function registerOpsRoutes(app: FastifyInstance) {
         const account = (
           await query<any>(
             `select * from student_course where org_id=$1 and student_id=$2 and status='active' and remaining_lessons > 0
+               and (expires_at is null or expires_at >= current_date)
              order by expires_at asc nulls last limit 1`,
             [orgId, studentId],
           )
@@ -306,7 +308,14 @@ export function registerOpsRoutes(app: FastifyInstance) {
             lessonDeducted = 1;
           }
         } else {
-          anomaly = 'NO_LESSON';
+          const expired = (
+            await query<any>(
+              `select id from student_course where org_id=$1 and student_id=$2 and status='active'
+                 and remaining_lessons > 0 and expires_at is not null and expires_at < current_date limit 1`,
+              [orgId, studentId],
+            )
+          )[0];
+          anomaly = expired ? 'LESSON_EXPIRED' : 'NO_LESSON';
         }
       }
     }
@@ -1204,10 +1213,21 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
       const account = (
         await tx.query<any>(
           `select * from student_course where org_id=$1 and student_id=$2 and status='active'
+             and (expires_at is null or expires_at >= current_date)
            order by expires_at asc nulls last limit 1`,
           [req.auth.orgId, mk.student_id],
         )
       )[0];
+      if (!account) {
+        const expired = (
+          await tx.query<any>(
+            `select id from student_course where org_id=$1 and student_id=$2 and status='active'
+               and expires_at is not null and expires_at < current_date limit 1`,
+            [req.auth.orgId, mk.student_id],
+          )
+        )[0];
+        if (expired) throw new ConflictError('该学员课时已过期，请先办理延期或续费后再销账');
+      }
       await tx.query(
         `insert into lesson_consumption (org_id, student_id, student_course_id, attendance_id, schedule_id, lessons, type, note, created_by)
          values ($1,$2,$3,$4,$5,1,'makeup','补课完成，扣减 1 课时',$6)`,
@@ -1680,4 +1700,5 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
   registerClosureRoutes(app);
   registerB4Routes(app);
   registerB5Routes(app);
+  registerB6Routes(app);
 }

@@ -55,6 +55,8 @@ export default function OpsPanel({
       contracts: () => api.opsGet('contracts'),
       orders: () => api.opsGet('orders'),
       refunds: () => api.opsGet('refunds'),
+      wallets: () => api.opsGet('wallets'),
+      coupons: () => api.opsGet('coupons'),
       receipts: () => api.opsGet('receipts'),
       homework: () => api.opsGet('homework'),
       lessonPlans: () => api.opsGet('lesson-plans'),
@@ -415,6 +417,62 @@ export default function OpsPanel({
                     ) : '—',
                   ])}
                 />
+              </Section>
+
+              <Section title="预存金 / 电子钱包" hint="充值写收款流水，可用于抵扣账单；在线支付通道未配置">
+                <Table
+                  cols={['学员', '校区', '余额', '流水', '操作']}
+                  rows={(data.wallets?.items ?? []).slice(0, 12).map((w: any) => [
+                    w.student_name,
+                    w.campus_name ?? '—',
+                    money(w.balance),
+                    w.txn_count,
+                    canFinance ? (
+                      <button
+                        key="t"
+                        type="button"
+                        className="text-[10.5px] text-brand-600"
+                        onClick={() => {
+                          const amount = Number(window.prompt('充值金额（元）', '1000'));
+                          if (!Number.isFinite(amount) || amount <= 0) return notify('error', '请输入有效金额');
+                          void act(() => api.opsPost(`wallets/${w.student_id}/topup`, { amount, method: 'other', note: '预存金充值' }), '充值已入账');
+                        }}
+                      >充值</button>
+                    ) : '—',
+                  ])}
+                />
+                <p className="mt-2 text-[10.5px] text-slate-400">{data.wallets?.boundary ?? '预存金记账在本地账本'}</p>
+              </Section>
+
+              <Section title="优惠券中心" hint="自建营销券，机构端核销抵扣账单">
+                <div className="mb-2 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    className="btn-ghost !py-1.5 !text-[11px]"
+                    disabled={!canFinance}
+                    onClick={() => {
+                      const name = window.prompt('券名称', '满 1000 减 300');
+                      if (!name) return;
+                      const value = Number(window.prompt('抵扣金额（元）', '300'));
+                      if (!Number.isFinite(value) || value <= 0) return notify('error', '请输入有效金额');
+                      const minAmount = Number(window.prompt('使用门槛（元，0 为无门槛）', '1000')) || 0;
+                      void act(() => api.opsPost('coupons', { name, kind: 'amount', value, minAmount, total: 100 }), '优惠券已创建');
+                    }}
+                  >新建满减券</button>
+                </div>
+                <Table
+                  cols={['名称', '编码', '类型', '额度', '门槛', '未用/已用', '状态']}
+                  rows={(data.coupons?.items ?? []).map((c: any) => [
+                    c.name,
+                    c.code,
+                    c.kind === 'amount' ? '满减' : '折扣',
+                    c.kind === 'amount' ? money(c.value) : `${c.value}%`,
+                    money(c.min_amount),
+                    `${c.unused}/${c.used_count}`,
+                    c.status,
+                  ])}
+                />
+                <p className="mt-2 text-[10.5px] text-slate-400">{data.coupons?.boundary ?? '仅支持本地核销'}</p>
               </Section>
 
               <Section title="收据 / 发票" hint="收款后可开具">
