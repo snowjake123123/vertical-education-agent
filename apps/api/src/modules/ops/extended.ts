@@ -128,6 +128,17 @@ async function applyApprovalEffect(tx: { query<T = any>(sql: string, params?: un
      values ($1,$2,$3,$4,$5,$6,'done',$7)`,
     [auth.orgId, studentId, student.class_group_id, toClassGroupId, priceDiff, billId, auth.userId],
   );
+  // 转班历史：关闭原班级区间并写入新班级，历史毛利按收款时的班级快照追溯
+  await tx.query(
+    `update student_class_history set ended_at=now(), reason=coalesce(reason,'集团终审转班')
+     where org_id=$1 and student_id=$2 and ended_at is null`,
+    [auth.orgId, studentId],
+  );
+  await tx.query(
+    `insert into student_class_history (org_id, student_id, class_group_id, reason, created_by)
+     values ($1,$2,$3,'集团终审转班',$4)`,
+    [auth.orgId, studentId, toClassGroupId, auth.userId],
+  );
   await tx.query(`update student set class_group_id=$1, updated_at=now() where id=$2 and org_id=$3`, [toClassGroupId, studentId, auth.orgId]);
   await tx.query(`update student_course set class_group_id=$1 where org_id=$2 and student_id=$3 and status='active'`, [toClassGroupId, auth.orgId, studentId]);
   return { applied: true, rtype: 'transfer', toClassGroupId, priceDiff, billId };

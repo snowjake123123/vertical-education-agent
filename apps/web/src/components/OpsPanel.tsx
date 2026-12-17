@@ -60,6 +60,7 @@ export default function OpsPanel({
       lessonPlans: () => api.opsGet('lesson-plans'),
       assessments: () => api.opsGet('assessments'),
       approvals: () => api.opsGet('approvals'),
+      makeupBoard: () => api.opsGet('makeup/schedule-board'),
       leaves: () => api.opsGet('leaves'),
       messages: () => api.opsGet('messages'),
       payroll: () => api.opsGet('payroll'),
@@ -477,6 +478,35 @@ export default function OpsPanel({
                     ) : '已批改',
                   ])} />
                 </div>
+              </Section>
+
+              <Section title="补课排期" hint="独立排期，自动校验常规课次与同学员补课冲突">
+                <Table
+                  cols={['学员', '班级', '状态', '时间', '老师', '操作']}
+                  rows={(data.makeupBoard?.items ?? []).map((m: any) => [
+                    m.student_name,
+                    m.class_name ?? '—',
+                    m.status === 'scheduled' ? '已排期' : '待排期',
+                    m.scheduled_at ? fmtDate(m.scheduled_at) : '—',
+                    m.teacher_name ?? '—',
+                    m.status !== 'scheduled' ? (
+                      <button
+                        key="s"
+                        type="button"
+                        className="text-[10.5px] text-brand-600"
+                        disabled={!canAcademic}
+                        onClick={() => {
+                          const when = window.prompt('补课时间（如 2026-12-20 18:00）', '');
+                          if (!when) return;
+                          const parsed = new Date(when.replace(' ', 'T') + ':00+08:00');
+                          if (Number.isNaN(parsed.getTime())) return notify('error', '时间格式不正确');
+                          const room = window.prompt('教室（可选）', 'A101') ?? undefined;
+                          void act(() => api.opsPost(`makeup/${m.id}/schedule`, { scheduledAt: parsed.toISOString(), room }), '补课已排期');
+                        }}
+                      >排期</button>
+                    ) : '—',
+                  ])}
+                />
               </Section>
 
               <Section title="合同管理" hint="创建草稿 → 机构/家长签署；线上签名留痕，CA 签章为外部依赖">

@@ -158,7 +158,8 @@ export async function computeClassProfit(orgId: string, month: string) {
     `select cg.id, cg.name, co.name as course_name, ca.name as campus_name,
             coalesce((select sum(case when p.direction='receipt' then p.amount else -p.amount end)
                       from payment p join student s on s.id=p.student_id
-                      where s.class_group_id=cg.id and p.org_id=$1 and to_char(p.paid_at,'YYYY-MM')=$2),0)::numeric as revenue,
+                      where coalesce(p.class_group_id, s.class_group_id)=cg.id and p.org_id=$1
+                        and to_char(p.paid_at,'YYYY-MM')=$2),0)::numeric as revenue,
             coalesce((select count(*)::int from class_attendance a
                       where a.class_group_id=cg.id and a.org_id=$1 and a.status='present'
                         and to_char(a.class_date,'YYYY-MM')=$2),0) as lessons

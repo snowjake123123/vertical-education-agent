@@ -73,3 +73,72 @@ alter table notification add constraint notification_kind_ck
                   'referral', 'makeup', 'withdrawal', 'schedule'));
 
 insert into schema_migration (version) values ('0007_b4_consistency') on conflict do nothing;
+
+-- ===========================================================================
+-- B5 体验与 AI
+-- ===========================================================================
+-- 多孩绑定与切换：家长记录当前选中的孩子
+alter table app_user add column if not exists active_student_id uuid references student(id) on delete set null;
+
+-- 定时简报真实执行记录（每次定时/手动运行一条，逐用户记录成功/失败）
+create table if not exists digest_run (
+  id          uuid primary key default gen_random_uuid(),
+  org_id      uuid references org(id) on delete cascade,
+  trigger     text not null default 'manual'
+              constraint digest_run_trigger_ck check (trigger in ('manual', 'schedule', 'retry')),
+  status      text not null default 'running'
+              constraint digest_run_status_ck check (status in ('running', 'success', 'partial', 'failed')),
+  users       integer not null default 0,
+  sent        integer not null default 0,
+  skipped     integer not null default 0,
+  failed      integer not null default 0,
+  started_at  timestamptz not null default now(),
+  finished_at timestamptz,
+  detail      jsonb not null default '[]'::jsonb
+);
+create index if not exists digest_run_org_time_idx on digest_run (org_id, started_at desc);
+
+-- 简报订阅：默认订阅，可关闭或改渠道（企微未配置时如实标注 simulated）
+create table if not exists digest_subscription (
+  user_id    uuid primary key references app_user(id) on delete cascade,
+  org_id     uuid not null references org(id) on delete cascade,
+  enabled    boolean not null default true,
+  channel    text not null default 'in_app'
+             constraint digest_subscription_channel_ck check (channel in ('in_app', 'wecom')),
+  updated_at timestamptz not null default now()
+);
+
+-- 转班历史：毛利按缴费时的班级归属，转班后可追溯
+create table if not exists student_class_history (
+  id                  uuid primary key default gen_random_uuid(),
+  org_id              uuid not null references org(id) on delete cascade,
+  student_id          uuid not null references student(id) on delete cascade,
+  class_group_id      uuid references class_group(id) on delete set null,
+  started_at          timestamptz not null default now(),
+  ended_at            timestamptz,
+  reason              text,
+  created_by          uuid references app_user(id) on delete set null
+);
+create index if not exists student_class_history_student_idx on student_class_history (student_id, started_at desc);
+create unique index if not exists student_class_history_open_uq on student_class_history (student_id) where ended_at is null;
+
+-- 存量学员补一条当前班级归属，保证首次转班前后的历史可追溯（幂等）
+insert into student_class_history (org_id, student_id, class_group_id, started_at)
+select s.org_id, s.id, s.class_group_id, coalesce(s.enrolled_at::timestamptz, s.created_at)
+from student s
+where s.class_group_id is not null
+  and not exists (
+    select 1 from student_class_history h where h.student_id = s.id and h.ended_at is null
+  );
+
+-- 补课独立排期：老师与教室直接记在补课记录上，不与常规班级课次混排
+alter table makeup_lesson add column if not exists teacher_id uuid references app_user(id) on delete set null;
+alter table makeup_lesson add column if not exists room text;
+
+-- 缴费班级快照：历史毛利按收款时的班级归属，不被后续转班改写
+alter table payment add column if not exists class_group_id uuid references class_group(id) on delete set null;
+create index if not exists payment_class_group_idx on payment (org_id, class_group_id, paid_at);
+update payment p set class_group_id = s.class_group_id
+  from student s where p.student_id = s.id and p.class_group_id is null and s.class_group_id is not null;
+
+insert into schema_migration (version) values ('0008_b5_experience_ai') on conflict do nothing;

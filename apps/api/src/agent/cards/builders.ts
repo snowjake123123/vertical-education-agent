@@ -581,12 +581,18 @@ export function digestCard(date: string, sections: DigestSection[]): Card {
 }
 
 export function helpCard(groups: Array<{ title: string; examples: Array<{ label: string; text: string }> }>): Card {
+  // 兜底可点击建议：把示例指令变成按钮，点击直接发送对应用户话术
+  const actions: CardAction[] = groups
+    .flatMap((g) => g.examples)
+    .slice(0, 6)
+    .map((e, i) => ({ id: `suggest_${i}`, label: e.label, kind: 'reply', payload: { text: e.text } }));
   return makeCard(
     'help',
     '我能帮你做这些',
     { groups },
     '我可以帮你登记试听、查线索与画像、出经营报表、分派任务。' +
       groups.map((g) => `${g.title}：${g.examples.map((e) => e.label).join('、')}`).join('；'),
+    { actions },
   );
 }
 

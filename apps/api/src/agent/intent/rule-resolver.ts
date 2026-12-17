@@ -880,6 +880,45 @@ function missingOf(intent: string, slots: Record<string, unknown>): string[] {
   });
 }
 
+const PRONOUN = /(他|她|这位|这位学员|这个(学生|孩子|学员)|该(学生|学员)|刚才那个|上一位|上一个)/;
+
+/** 会话内指代承接：上文刚操作过的学员，用「他/这个学生」等指代时自动补槽 */
+function applyEntityHint(
+  result: RuleResult,
+  text: string,
+  hint: { tool: string; ids: string[] } | null | undefined,
+  data: Data,
+): RuleResult {
+  if (!hint?.ids?.length || !PRONOUN.test(text)) return result;
+  const student = data.students.find((s) => s.id === hint.ids[0]);
+  if (!student) return result;
+  const slots = { ...result.slots };
+  const required = requiredOf(result.intent);
+  let filled = false;
+  if (required.includes('studentId') && !slots.studentId) {
+    slots.studentId = student.id;
+    filled = true;
+  }
+  if (required.includes('studentName') && !slots.studentName) {
+    slots.studentName = student.name;
+    filled = true;
+  }
+  if (required.includes('leadId') && !slots.leadId) {
+    const lead = data.leads.find((l) => l.student_name === student.name);
+    if (lead) {
+      slots.leadId = lead.id;
+      filled = true;
+    }
+  }
+  if (!filled) return result;
+  return {
+    ...result,
+    slots,
+    missing: missingOf(result.intent, slots),
+    confidence: Math.max(result.confidence, 2),
+  };
+}
+
 function continueDraft(text: string, draft: RuleDraft, data: Data, taskIdHint?: string): RuleResult {
   const slots: Record<string, unknown> = { ...draft.slots };
   const before = JSON.stringify(slots);
@@ -953,9 +992,11 @@ export async function resolveByRules(input: {
   auth: AuthContext;
   draft?: RuleDraft | null;
   taskIdHint?: string | null;
+  entityHint?: { tool: string; ids: string[] } | null;
 }): Promise<RuleResult> {
   const text = input.text.trim();
   const data = await loadData(input.auth);
+  const withHint = (r: RuleResult) => applyEntityHint(r, text, input.entityHint, data);
 
   if (/^(算了|取消|不用了|先不弄了|不弄了)[。!！]?$/.test(text)) {
     return { intent: 'cancelled', tool: '', slots: {}, missing: [], confidence: 9, cancelled: true };
@@ -968,7 +1009,7 @@ export async function resolveByRules(input: {
     if (!(score >= 2 && spec.intent !== input.draft.intent)) {
       const continued = continueDraft(text, input.draft, data, input.taskIdHint ?? undefined);
       // 用户既没补上槽位，也不是一句短答案：放弃草稿，按新问题处理
-      if (continued.confidence > 1 || text.trim().length <= 8) return continued;
+      if (continued.confidence > 1 || text.trim().length <= 8) return withHint(continued);
       if (score < 2) {
         return { intent: 'help', tool: 'help.commands', slots: {}, missing: [], confidence: score };
       }
@@ -982,7 +1023,7 @@ export async function resolveByRules(input: {
   const base = baseSlots(text, data);
   const slots = buildSlots(spec.intent, text, data, base, input.taskIdHint ?? undefined);
   const missing = missingOf(spec.intent, slots);
-  return { intent: spec.intent, tool: spec.tool, slots, missing, confidence: score };
+  return withHint({ intent: spec.intent, tool: spec.tool, slots, missing, confidence: score });
 }
 
 export function slotQuestion(intent: string, missing: string[], slots: Record<string, unknown>): string {

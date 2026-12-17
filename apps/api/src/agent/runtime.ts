@@ -53,6 +53,7 @@ interface StoredContext {
   draft: RuleDraft | null;
   pendingActionId: string | null;
   lastResultRef: { tool: string; ids: string[] } | null;
+  lastStudent?: { id: string; name?: string } | null;
   turnCount?: number;
 }
 
@@ -62,6 +63,7 @@ function readContext(session: AgentSession): StoredContext {
     draft: c.draft ?? null,
     pendingActionId: c.pendingActionId ?? null,
     lastResultRef: c.lastResultRef ?? null,
+    lastStudent: c.lastStudent ?? null,
     turnCount: c.turnCount ?? 0,
   };
 }
@@ -359,6 +361,7 @@ async function runRuleTurn(input: AgentTurnInput, ctx: StoredContext, mode: 'rul
     taskIdHint:
       input.session.task_id ??
       (ctx.lastResultRef?.tool === 'task.list' ? (ctx.lastResultRef.ids?.[0] ?? null) : null),
+    entityHint: ctx.lastStudent ? { tool: 'student', ids: [ctx.lastStudent.id] } : (ctx.lastResultRef ?? null),
   });
 
   if (resolved.cancelled) {
@@ -412,11 +415,13 @@ async function runRuleTurn(input: AgentTurnInput, ctx: StoredContext, mode: 'rul
       };
     }
     const ids = (r.outcome.after?.ids as string[]) ?? (r.outcome.resourceId ? [r.outcome.resourceId] : []);
+    const studentId = typeof toolArgs.studentId === 'string' ? toolArgs.studentId : (r.outcome.after?.studentId as string | undefined);
     await saveContext(input.session.id, {
       ...ctx,
       draft: null,
       pendingActionId: null,
       lastResultRef: { tool: def.name, ids },
+      lastStudent: studentId ? { id: studentId, name: typeof toolArgs.studentName === 'string' ? toolArgs.studentName : ctx.lastStudent?.name } : ctx.lastStudent ?? null,
       turnCount: (ctx.turnCount ?? 0) + 1,
     });
     return {
