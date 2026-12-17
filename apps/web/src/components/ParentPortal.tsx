@@ -1,20 +1,21 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, loadAuth, saveAuth, type AuthInfo, type ParentOverview } from '../api';
 import Icon from '../components/Icon';
+import { LangToggle, useI18n, type I18nKey } from '../i18n';
 
 type Tab = 'home' | 'schedule' | 'attendance' | 'lessons' | 'finance' | 'contracts' | 'comments' | 'homework' | 'comm' | 'growth';
 
-const TABS: Array<{ key: Tab; label: string }> = [
-  { key: 'home', label: '首页' },
-  { key: 'schedule', label: '课表' },
-  { key: 'attendance', label: '考勤' },
-  { key: 'lessons', label: '课消' },
-  { key: 'finance', label: '缴费' },
-  { key: 'contracts', label: '合同' },
-  { key: 'homework', label: '作业' },
-  { key: 'comm', label: '沟通' },
-  { key: 'growth', label: '成长' },
-  { key: 'comments', label: '点评' },
+const TABS: Array<{ key: Tab; label: I18nKey }> = [
+  { key: 'home', label: 'tab.home' },
+  { key: 'schedule', label: 'tab.schedule' },
+  { key: 'attendance', label: 'tab.attendance' },
+  { key: 'lessons', label: 'tab.lessons' },
+  { key: 'finance', label: 'tab.finance' },
+  { key: 'contracts', label: 'tab.contracts' },
+  { key: 'homework', label: 'tab.homework' },
+  { key: 'comm', label: 'tab.comm' },
+  { key: 'growth', label: 'tab.growth' },
+  { key: 'comments', label: 'tab.comments' },
 ];
 
 const ATT_LABEL: Record<string, { text: string; cls: string }> = {
@@ -47,6 +48,7 @@ function fmt(iso?: string | null, withTime = true) {
 }
 
 export default function ParentPortal() {
+  const { t } = useI18n();
   const [auth, setAuth] = useState<AuthInfo | null>(() => loadAuth());
   const [data, setData] = useState<ParentOverview | null>(null);
   const [loading, setLoading] = useState(false);
@@ -152,32 +154,32 @@ export default function ParentPortal() {
             <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-600 to-sky-400 text-white">
               <Icon name="users" className="h-5 w-5" />
             </div>
-            <h1 className="mt-3 text-[18px] font-semibold text-slate-800">家长端</h1>
-            <p className="mt-1 text-[11.5px] text-slate-400">查看孩子的课表、考勤、课消、点评与缴费</p>
+            <h1 className="mt-3 text-[18px] font-semibold text-slate-800">{t('parent.login')}</h1>
+            <p className="mt-1 text-[11.5px] text-slate-400">{t('login.subtitle')}</p>
           </div>
           <div className="space-y-3">
             <div>
-              <label className="mb-1 block text-[11px] text-slate-500">手机号</label>
-              <input className="field" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="家长手机号" />
+              <label className="mb-1 block text-[11px] text-slate-500">{t('login.phone')}</label>
+              <input className="field" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={t('parent.bindPhone')} />
             </div>
             <div>
-              <label className="mb-1 block text-[11px] text-slate-500">密码</label>
+              <label className="mb-1 block text-[11px] text-slate-500">{t('login.password')}</label>
               <input
                 type="password"
                 className="field"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void login()}
-                placeholder="登录密码"
+                placeholder={t('login.passwordPlaceholder')}
               />
             </div>
             {error ? <p className="text-[11.5px] text-rose-600">{error}</p> : null}
             <button type="button" className="btn-primary w-full !py-2.5" disabled={busy} onClick={() => void login()}>
-              {busy ? '登录中…' : '登录'}
+              {busy ? t('login.submitting') : t('login.submit')}
             </button>
-            <p className="text-center text-[10.5px] text-slate-400">演示家长账号：13800138000 / Demo123456</p>
+            <p className="text-center text-[10.5px] text-slate-400">{t('parent.loginHint')}</p>
             <a href="/" className="block text-center text-[10.5px] text-brand-600">
-              返回机构工作台
+              {t('parent.backWorkbench')}
             </a>
           </div>
         </div>
@@ -198,13 +200,14 @@ export default function ParentPortal() {
             <Icon name="users" className="h-4 w-4" />
           </div>
           <div className="min-w-0 flex-1">
-            <div className="text-[13px] font-semibold text-slate-800">启明教育 · 家长端</div>
+            <div className="text-[13px] font-semibold text-slate-800">{t('parent.title')}</div>
             <div className="text-[10.5px] text-slate-400">
-              {child ? `${child.name} · ${child.class_name ?? '未分班'}` : '暂无孩子绑定'} · {auth.user.name}
+              {child ? `${child.name} · ${child.class_name ?? '未分班'}` : t('parent.noChild')} · {auth.user.name}
             </div>
           </div>
+          <LangToggle className="!border-0 !bg-transparent" />
           <button type="button" className="text-[10.5px] text-slate-400" onClick={logout}>
-            退出
+            {t('parent.exit')}
           </button>
         </div>
       </header>
@@ -226,30 +229,30 @@ export default function ParentPortal() {
             ))}
           </div>
         ) : null}
-        {loading ? <div className="py-16 text-center text-[12px] text-slate-400">加载中…</div> : null}
+        {loading ? <div className="py-16 text-center text-[12px] text-slate-400">{t('parent.loading')}</div> : null}
         {error ? (
           <div className="mb-3 rounded-xl bg-rose-50 px-3 py-2 text-[11.5px] text-rose-600">
             {error}
             <button type="button" className="ml-2 underline" onClick={() => void load()}>
-              重试
+              {t('parent.retry')}
             </button>
           </div>
         ) : null}
 
         {!children.length && !loading ? (
           <div className="rounded-2xl border border-slate-100 bg-white px-4 py-6 text-center">
-            <p className="text-[12.5px] text-slate-500">当前账号还没有绑定孩子</p>
-            <p className="mt-1 text-[11px] text-slate-400">用家长手机号 + 学员姓名即可绑定（短信校验通道未配置）。</p>
+            <p className="text-[12.5px] text-slate-500">{t('parent.bindTitle')}</p>
+            <p className="mt-1 text-[11px] text-slate-400">{t('parent.bindHint')}</p>
             <div className="mt-4 space-y-2 text-left">
-              <input className="field" placeholder="家长手机号" value={bindPhone} onChange={(e) => setBindPhone(e.target.value)} />
-              <input className="field" placeholder="学员姓名" value={bindName} onChange={(e) => setBindName(e.target.value)} />
+              <input className="field" placeholder={t('parent.bindPhone')} value={bindPhone} onChange={(e) => setBindPhone(e.target.value)} />
+              <input className="field" placeholder={t('parent.bindName')} value={bindName} onChange={(e) => setBindName(e.target.value)} />
               <button type="button" className="btn-primary w-full !py-2.5" disabled={busy} onClick={() => void bindChild()}>
-                {busy ? '绑定中…' : '绑定孩子'}
+                {busy ? t('parent.binding') : t('parent.bindSubmit')}
               </button>
             </div>
             {bindTip ? <p className="mt-2 text-[11px] text-amber-600">{bindTip}</p> : null}
             <a href="/" className="mt-4 inline-block text-[11.5px] text-brand-600">
-              返回机构工作台
+              {t('parent.backWorkbench')}
             </a>
           </div>
         ) : null}
@@ -257,16 +260,16 @@ export default function ParentPortal() {
         {children.length ? (
           <>
             <div className="mb-3 flex gap-1 overflow-x-auto rounded-xl bg-white p-1 shadow-sm no-scrollbar">
-              {TABS.map((t) => (
+              {TABS.map((item) => (
                 <button
-                  key={t.key}
+                  key={item.key}
                   type="button"
-                  onClick={() => setTab(t.key)}
+                  onClick={() => setTab(item.key)}
                   className={`min-w-[54px] shrink-0 whitespace-nowrap rounded-lg px-2 py-1.5 text-[11.5px] font-medium transition ${
-                    tab === t.key ? 'bg-brand-50 text-brand-700' : 'text-slate-500'
+                    tab === item.key ? 'bg-brand-50 text-brand-700' : 'text-slate-500'
                   }`}
                 >
-                  {t.label}
+                  {t(item.label)}
                 </button>
               ))}
             </div>

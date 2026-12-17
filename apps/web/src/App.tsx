@@ -19,6 +19,7 @@ import DataPanel from './components/DataPanel';
 import SettingsPanel from './components/SettingsPanel';
 import OpsPanel from './components/OpsPanel';
 import Icon from './components/Icon';
+import { LangToggle, useI18n } from './i18n';
 
 const DEMO_ACCOUNTS: Array<{ key: string; roleKey: RoleKey; userId?: string; name: string; desc: string }> = [
   { key: 'admin', roleKey: 'admin', name: '赵敏', desc: '全机构数据 · 权限与审计' },
@@ -56,6 +57,7 @@ function fmtTime(iso: string) {
 }
 
 export default function App() {
+  const { t } = useI18n();
   const [auth, setAuth] = useState<AuthInfo | null>(() => loadAuth());
   const [ready, setReady] = useState<any>(null);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -543,14 +545,15 @@ export default function App() {
           <div className="absolute -right-24 bottom-0 h-80 w-80 rounded-full bg-emerald-200/40 blur-3xl" />
         </div>
         <div className="relative w-full max-w-3xl animate-fadeUp">
+          <div className="mb-3 flex justify-end">
+            <LangToggle />
+          </div>
           <div className="mb-7 text-center">
             <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-600 to-sky-400 text-white shadow-soft">
               <Icon name="spark" className="h-6 w-6" />
             </div>
-            <h1 className="mt-4 text-[24px] font-semibold tracking-tight text-slate-800">教育业务 Agent</h1>
-            <p className="mt-1.5 text-[12.5px] text-slate-500">
-              对话式招生与经营助手 · 注册即用，多机构数据隔离
-            </p>
+            <h1 className="mt-4 text-[24px] font-semibold tracking-tight text-slate-800">{t('app.name')}</h1>
+            <p className="mt-1.5 text-[12.5px] text-slate-500">{t('login.subtitle')}</p>
             <div className="mt-3 flex flex-wrap items-center justify-center gap-2 text-[10.5px] text-slate-400">
               <span className="pill border border-white bg-white/80 text-slate-500">
                 <span className={`mr-1 h-1.5 w-1.5 rounded-full ${ready?.llm?.enabled ? 'bg-emerald-500' : 'bg-amber-400'}`} />
@@ -564,9 +567,9 @@ export default function App() {
           <div className="panel p-5">
             <div className="mb-4 flex gap-1 rounded-xl bg-slate-100/70 p-1">
               {[
-                { key: 'account', label: '账号登录' },
-                { key: 'register', label: '注册机构' },
-                { key: 'demo', label: '一键体验' },
+                { key: 'account', label: t('login.tabAccount') },
+                { key: 'register', label: t('login.tabRegister') },
+                { key: 'demo', label: t('login.tabDemo') },
               ].map((t) => (
                 <button
                   key={t.key}
@@ -584,40 +587,38 @@ export default function App() {
             {loginTab === 'account' ? (
               <div className="space-y-3">
                 <div>
-                  <label className="mb-1 block text-[11px] text-slate-500">手机号</label>
+                  <label className="mb-1 block text-[11px] text-slate-500">{t('login.phone')}</label>
                   <input
                     className="field"
                     value={loginForm.phone}
                     onChange={(e) => setLoginForm({ ...loginForm, phone: e.target.value })}
-                    placeholder="请输入手机号"
+                    placeholder={t('login.phonePlaceholder')}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-slate-500">密码</label>
+                  <label className="mb-1 block text-[11px] text-slate-500">{t('login.password')}</label>
                   <input
                     type="password"
                     className="field"
                     value={loginForm.password}
                     onChange={(e) => setLoginForm({ ...loginForm, password: e.target.value })}
                     onKeyDown={(e) => e.key === 'Enter' && loginAccount()}
-                    placeholder="请输入密码"
+                    placeholder={t('login.passwordPlaceholder')}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] text-slate-500">机构编码（同一手机号属于多个机构时必填）</label>
+                  <label className="mb-1 block text-[11px] text-slate-500">{t('login.orgCode')}</label>
                   <input
                     className="field"
                     value={loginForm.orgCode}
                     onChange={(e) => setLoginForm({ ...loginForm, orgCode: e.target.value })}
-                    placeholder="例如 demo-edu，可留空"
+                    placeholder={t('login.orgCodePlaceholder')}
                   />
                 </div>
                 <button type="button" className="btn-primary w-full !py-2.5" disabled={Boolean(loginBusy)} onClick={loginAccount}>
-                  {loginBusy === 'account' ? '登录中…' : '登录'}
+                  {loginBusy === 'account' ? t('login.submitting') : t('login.submit')}
                 </button>
-                <p className="text-center text-[10.5px] text-slate-400">
-                  演示账号：13800000003（招生顾问）/ 13800000002（校长），密码 Demo123456
-                </p>
+                <p className="text-center text-[10.5px] text-slate-400">{t('login.demoHint')}</p>
               </div>
             ) : null}
 
@@ -826,6 +827,7 @@ export default function App() {
               </div>
             ) : null}
           </div>
+          <LangToggle className="mt-0.5" />
           {auth.permissions?.includes('report:read') || roleKey === 'admin' || roleKey === 'principal' ? (
             <button
               type="button"
@@ -833,7 +835,7 @@ export default function App() {
               className="btn-ghost shrink-0 !px-2 !py-1.5 !text-[11px] xl:!px-2.5"
               title="经营中心"
             >
-              <Icon name="chart" className="h-3.5 w-3.5" /> <span className="hidden xl:inline">经营</span>
+              <Icon name="chart" className="h-3.5 w-3.5" /> <span className="hidden xl:inline">{t('nav.ops')}</span>
             </button>
           ) : null}
           {auth.permissions?.includes('org:manage') || roleKey === 'admin' ? (
@@ -843,7 +845,7 @@ export default function App() {
               className="btn-ghost shrink-0 !px-2 !py-1.5 !text-[11px] xl:!px-2.5"
               title="机构设置"
             >
-              <Icon name="settings" className="h-3.5 w-3.5" /> <span className="hidden xl:inline">设置</span>
+              <Icon name="settings" className="h-3.5 w-3.5" /> <span className="hidden xl:inline">{t('nav.settings')}</span>
             </button>
           ) : null}
           {roleKey !== 'parent' ? (
@@ -854,17 +856,17 @@ export default function App() {
               className="btn-ghost shrink-0 !px-2 !py-1.5 !text-[11px] xl:!px-2.5"
               title="生成今日待办"
             >
-              <Icon name="inbox" className="h-3.5 w-3.5" /> <span className="hidden xl:inline">今日待办</span>
+              <Icon name="inbox" className="h-3.5 w-3.5" /> <span className="hidden xl:inline">{t('nav.digest')}</span>
             </button>
           ) : null}
           {roleKey === 'parent' ? (
             <a href="/h5" className="btn-ghost shrink-0 !px-2 !py-1.5 !text-[11px] xl:!px-2.5" title="家长端 H5">
-              <Icon name="users" className="h-3.5 w-3.5" /> <span className="hidden xl:inline">家长端</span>
+              <Icon name="users" className="h-3.5 w-3.5" /> <span className="hidden xl:inline">{t('nav.parent')}</span>
             </a>
           ) : null}
           {['teacher', 'principal', 'admin'].includes(roleKey) ? (
             <a href="/m" className="btn-ghost shrink-0 !px-2 !py-1.5 !text-[11px] xl:!px-2.5" title="老师移动端点名">
-              <Icon name="users" className="h-3.5 w-3.5" /> <span className="hidden xl:inline">老师端</span>
+              <Icon name="users" className="h-3.5 w-3.5" /> <span className="hidden xl:inline">{t('nav.teacher')}</span>
             </a>
           ) : null}
           <button
@@ -873,7 +875,7 @@ export default function App() {
             className="btn-ghost shrink-0 !px-2 !py-1.5 !text-[11px] xl:!px-2.5"
             title="底层数据视图"
           >
-            <Icon name="database" className="h-3.5 w-3.5" /> <span className="hidden xl:inline">数据视图</span>
+            <Icon name="database" className="h-3.5 w-3.5" /> <span className="hidden xl:inline">{t('nav.views')}</span>
           </button>
           </div>
         </header>
@@ -881,7 +883,7 @@ export default function App() {
         <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6">
           <div className="mx-auto flex max-w-3xl flex-col gap-4">
             {loadingMsg ? (
-              <div className="py-10 text-center text-[12px] text-slate-400">加载会话…</div>
+              <div className="py-10 text-center text-[12px] text-slate-400">{t('workbench.loading')}</div>
             ) : null}
 
             {!loadingMsg && !messages.length && !streaming ? (

@@ -7,6 +7,7 @@ import PublicCampaign from './components/PublicCampaign';
 import CheckinPage from './components/CheckinPage';
 import TeacherMobile from './components/TeacherMobile';
 import MiniProgram from './components/MiniProgram';
+import { I18nProvider } from './i18n';
 import './styles.css';
 
 const queryClient = new QueryClient({
@@ -18,7 +19,9 @@ const queryClient = new QueryClient({
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <RouteSwitch />
+      <I18nProvider>
+        <RouteSwitch />
+      </I18nProvider>
     </QueryClientProvider>
   </StrictMode>,
 );

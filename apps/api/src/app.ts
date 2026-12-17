@@ -23,6 +23,7 @@ import { registerNotificationRoutes } from './modules/notifications/routes';
 import { registerReportRoutes } from './modules/reports/routes';
 import { registerParentRoutes } from './modules/parent/routes';
 import { registerOpsRoutes } from './modules/ops/routes';
+import { registerEcosystemRoutes } from './modules/ecosystem/routes';
 import { registerParityOpsRoutes } from './modules/ops/parity';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -111,6 +112,7 @@ export async function buildApp(opts: BuildOptions = {}): Promise<FastifyInstance
   registerReportRoutes(app);
   registerParentRoutes(app);
   registerOpsRoutes(app);
+  registerEcosystemRoutes(app);
   registerParityOpsRoutes(app);
 
   const hasWeb = fs.existsSync(path.join(WEB_DIST, 'index.html'));
