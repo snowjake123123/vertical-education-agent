@@ -12,8 +12,72 @@ function item(id: string, title: string, meta: string, text: string) {
   return { id, title, meta, text };
 }
 
+export type ReportMetric = 'leads' | 'trials' | 'conversions' | 'revenue' | 'attendance';
+
+export async function computeReportMetrics(
+  orgId: string,
+  metrics: ReportMetric[],
+): Promise<Array<{ key: ReportMetric; label: string; value: string }>> {
+  const out: Array<{ key: ReportMetric; label: string; value: string }> = [];
+  for (const key of metrics) {
+    if (key === 'leads') {
+      const r = await query<{ c: number }>(
+        `select count(*)::int as c from lead where org_id=$1 and created_at >= date_trunc('week', now())`,
+        [orgId],
+      );
+      out.push({ key, label: '本周新增线索', value: `${r[0]?.c ?? 0} 条` });
+    } else if (key === 'trials') {
+      const r = await query<{ c: number }>(
+        `select count(*)::int as c from trial where org_id=$1 and created_at >= date_trunc('week', now())`,
+        [orgId],
+      );
+      out.push({ key, label: '本周试听预约', value: `${r[0]?.c ?? 0} 节` });
+    } else if (key === 'conversions') {
+      const r = await query<{ c: number }>(
+        `select count(*)::int as c from student where org_id=$1 and created_at >= date_trunc('week', now())`,
+        [orgId],
+      );
+      out.push({ key, label: '本周新增学员', value: `${r[0]?.c ?? 0} 人` });
+    } else if (key === 'revenue') {
+      const r = await query<{ s: number }>(
+        `select coalesce(sum(amount), 0)::numeric as s from payment
+         where org_id=$1 and direction='receipt' and paid_at >= date_trunc('week', now())`,
+        [orgId],
+      );
+      out.push({ key, label: '本周收款', value: `¥${Number(r[0]?.s ?? 0).toLocaleString('zh-CN')}` });
+    } else if (key === 'attendance') {
+      const r = await query<{ present: number; total: number }>(
+        `select count(*) filter (where status='present')::int as present, count(*)::int as total
+         from class_attendance where org_id=$1 and class_date >= date_trunc('week', now())::date`,
+        [orgId],
+      );
+      out.push({ key, label: '本周出勤', value: `${r[0]?.present ?? 0}/${r[0]?.total ?? 0} 次` });
+    }
+  }
+  return out;
+}
+
+async function buildTemplateSection(auth: AuthContext): Promise<DigestSection | null> {
+  const org = await query<any>(`select settings from org where id=$1`, [auth.orgId]);
+  const templateId = org[0]?.settings?.digestTemplateId;
+  if (!templateId) return null;
+  const rows = await query<any>(`select * from report_template where org_id=$1 and id=$2`, [auth.orgId, templateId]);
+  const tpl = rows[0];
+  if (!tpl) return null;
+  const metrics = (tpl.metrics ?? []).filter((m: string) => ['leads', 'trials', 'conversions', 'revenue', 'attendance'].includes(m)) as ReportMetric[];
+  if (!metrics.length) return null;
+  const values = await computeReportMetrics(auth.orgId, metrics);
+  return {
+    key: 'report',
+    title: `${tpl.name}（本周）`,
+    items: values.map((m) => item(m.key, `${m.label}：${m.value}`, '招生周报', `查一下${m.label}`)),
+  };
+}
+
 export async function buildSections(auth: AuthContext): Promise<DigestSection[]> {
   const sections: DigestSection[] = [];
+  const report = await buildTemplateSection(auth);
+  if (report) sections.push(report);
   const p = new Params();
   const taskScope = scopeFragment('task', 't', auth, p);
   const tasks = await query<any>(
@@ -247,6 +311,18 @@ export async function buildSections(auth: AuthContext): Promise<DigestSection[]>
   return sections.filter((s) => s.items.length > 0);
 }
 
+async function logDigestRun(auth: AuthContext, after: Record<string, unknown>) {
+  try {
+    await query(
+      `insert into ops_change_log (org_id, entity_type, entity_id, action, after, created_by)
+       values ($1,'digest',$1,'run_user',$2,$3)`,
+      [auth.orgId, JSON.stringify(after), auth.userId],
+    );
+  } catch (err) {
+    console.warn('[digest] log run failed', (err as Error).message);
+  }
+}
+
 export async function runDigestForUser(auth: AuthContext): Promise<{
   skipped: boolean;
   sections: DigestSection[];
@@ -254,7 +330,10 @@ export async function runDigestForUser(auth: AuthContext): Promise<{
   messageId?: string;
 }> {
   const sections = await buildSections(auth);
-  if (!sections.length) return { skipped: true, sections };
+  if (!sections.length) {
+    await logDigestRun(auth, { status: 'skipped', sections: 0, userId: auth.userId });
+    return { skipped: true, sections };
+  }
   const session = await ensureInbox(auth);
   const date = todayDate();
   const card = digestCard(date, sections);
@@ -285,6 +364,13 @@ export async function runDigestForUser(auth: AuthContext): Promise<{
     auth.orgId,
     `【今日待办】${auth.name}：` + sections.map((s) => `${s.title} ${s.items.length} 项`).join('，'),
   );
+  await logDigestRun(auth, {
+    status: 'sent',
+    userId: auth.userId,
+    sections: sections.length,
+    items: sections.reduce((n, s) => n + s.items.length, 0),
+    titles: sections.map((s) => s.title),
+  });
   return { skipped: false, sections, sessionId: session.id, messageId };
 }
 

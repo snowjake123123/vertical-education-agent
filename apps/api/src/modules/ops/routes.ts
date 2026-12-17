@@ -955,7 +955,8 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
            where org_id=$1 and student_id=$2 and status in ('draft','signed') returning id`,
           [req.auth.orgId, id],
         );
-        await tx.query(`update student set class_group_id=null, updated_at=now() where id=$1 and org_id=$2`, [id, req.auth.orgId]);
+        // 保留班级归属作为历史记录；点名名单按 status='active' 过滤，退学后自然不在名单
+        await tx.query(`update student set updated_at=now() where id=$1 and org_id=$2`, [id, req.auth.orgId]);
         await tx.query(
           `insert into notification (org_id, user_id, kind, title, body, payload, channel, dedupe_key)
            select $1, parent_user_id, 'withdrawal', '退学办理完成', '退学手续已完成，剩余课时与账单已冻结/关闭',$2,'in_app',$3
@@ -1573,19 +1574,84 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
       [req.auth.orgId],
     );
     const configured = Boolean(cfg[0]?.status === 'enabled' && cfg[0]?.config?.appId && cfg[0]?.config?.secret && cfg[0]?.config?.templateId);
-    const status = configured ? 'queued' : 'simulated';
+    let status = 'simulated';
+    let error: string | null = null;
+    let via: string | null = null;
+    const cfgData = cfg[0]?.config ?? {};
+    if (configured) {
+      try {
+        via = 'wechat-mp';
+        const tokenRes = await fetch(
+          `https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid=${encodeURIComponent(String(cfgData.appId))}&secret=${encodeURIComponent(String(cfgData.secret))}`,
+          { signal: AbortSignal.timeout(6000) },
+        );
+        const tokenJson: any = await tokenRes.json().catch(() => ({}));
+        if (!tokenJson.access_token) {
+          status = 'failed';
+          error = `access_token: ${tokenJson.errmsg ?? '获取失败'}`;
+        } else {
+          const parent = st[0].parent_user_id
+            ? await query<any>(`select wechat_openid from app_user where id=$1`, [st[0].parent_user_id])
+            : [];
+          const openid = parent[0]?.wechat_openid;
+          if (!openid) {
+            status = 'failed';
+            error = 'missing_openid：家长尚未绑定微信 openid';
+          } else {
+            const data = Object.keys(body.data).length
+              ? Object.fromEntries(Object.entries(body.data).map(([k, v]) => [k, { value: String(v) }]))
+              : { thing1: { value: st[0].name.slice(0, 20) }, thing2: { value: body.template.slice(0, 20) } };
+            const sendRes = await fetch(
+              `https://api.weixin.qq.com/cgi-bin/message/subscribe/send?access_token=${encodeURIComponent(String(tokenJson.access_token))}`,
+              {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  touser: openid,
+                  template_id: String(cfgData.templateId),
+                  page: `pages/index?studentId=${st[0].id}`,
+                  miniprogram_state: 'developer',
+                  lang: 'zh_CN',
+                  data,
+                }),
+                signal: AbortSignal.timeout(6000),
+              },
+            );
+            const sendJson: any = await sendRes.json().catch(() => ({}));
+            if (sendJson.errcode === 0) status = 'sent';
+            else {
+              status = 'failed';
+              error = `send: ${sendJson.errcode} ${sendJson.errmsg ?? ''}`;
+            }
+          }
+        }
+      } catch (err) {
+        status = 'failed';
+        error = (err as Error).message;
+      }
+    }
     const rows = await query<{ id: string }>(
       `insert into wechat_notify_log (org_id, user_id, template, payload, status)
        values ($1,$2,$3,$4,$5) returning id`,
-      [req.auth.orgId, st[0].parent_user_id ?? null, body.template, JSON.stringify({ studentId: st[0].id, ...body.data }), status],
+      [
+        req.auth.orgId,
+        st[0].parent_user_id ?? null,
+        body.template,
+        JSON.stringify({ studentId: st[0].id, ...body.data, via, error }),
+        status,
+      ],
     );
-    await log(req, 'ops.wechat.notify', 'student', st[0].id, { template: body.template, status });
+    await log(req, 'ops.wechat.notify', 'student', st[0].id, { template: body.template, status, error });
     return {
       ok: true,
       logId: rows[0].id,
       status,
+      via,
+      error,
       boundary: configured
-        ? '已入队，生产环境由微信 access_token 任务下发；本演示未持有真实模板授权。'
+        ? status === 'sent'
+          ? '已通过微信订阅消息接口真实下发。'
+          : `已配置微信参数，但本次未送达：${error ?? '未知原因'}。`
         : '未配置企业主体小程序 AppID/Secret/模板 ID，本次仅记录 simulated 日志，未真实下发。',
     };
   });

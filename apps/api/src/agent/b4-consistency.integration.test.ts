@@ -279,7 +279,8 @@ describe('B4 财务与运营一致性', () => {
     const contract = (await query<any>(`select status from student_contract where id='00000000-0000-0000-0000-000000002199'`))[0];
     expect(contract.status).toBe('terminated');
     const student = (await query<any>(`select class_group_id from student where id=$1`, [ST_WXM]))[0];
-    expect(student.class_group_id).toBeNull();
+    // 保留班级历史归属，点名名单由 status='active' 过滤，退学后不再出现
+    expect(student.class_group_id).not.toBeNull();
     const notice = await query<any>(`select title from notification where user_id='00000000-0000-0000-0000-000000000206' and kind='withdrawal'`);
     expect(notice.length).toBe(1);
   });

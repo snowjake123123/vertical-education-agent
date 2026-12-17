@@ -73,13 +73,20 @@ export function registerDigestRoutes(app: FastifyInstance) {
 }
 
 export function startDigestScheduler() {
-  if (!env.DIGEST_ENABLED) return;
-  if (!cron.validate(env.DIGEST_CRON)) {
-    console.warn('[digest] invalid cron expression:', env.DIGEST_CRON);
-    return;
+  rescheduleDigest(env.DIGEST_CRON);
+}
+
+/** 运行时可调整订阅时间：停掉旧任务并按新 cron 重建（M9-05） */
+export function rescheduleDigest(expr: string): boolean {
+  if (!env.DIGEST_ENABLED) return false;
+  if (!cron.validate(expr)) {
+    console.warn('[digest] invalid cron expression:', expr);
+    return false;
   }
+  task?.stop();
+  task = null;
   task = cron.schedule(
-    env.DIGEST_CRON,
+    expr,
     () => {
       runDigestAll('schedule')
         .then((r) => console.log('[digest] run', r))
@@ -87,7 +94,8 @@ export function startDigestScheduler() {
     },
     { timezone: env.DEFAULT_TIMEZONE },
   );
-  console.log(`[digest] scheduler started: ${env.DIGEST_CRON} ${env.DEFAULT_TIMEZONE}`);
+  console.log(`[digest] scheduler started: ${expr} ${env.DEFAULT_TIMEZONE}`);
+  return true;
 }
 
 export function stopDigestScheduler() {
