@@ -9,6 +9,8 @@ import { getTool } from '../../agent/tools/registry';
 import { auditRest, checkinToken, opsOverview, PUBLIC_BASE_URL, qrSvg, requirePermission, verifyApiKey } from './service';
 import { EVENT_CATALOG } from '../push/webhook';
 import { env } from '../../config/env';
+import { completeWithLlm } from '../../agent/llm/provider';
+import { resolveLlmConfig } from '../../agent/llm/config';
 
 function guard(auth: AuthContext, code: string) {
   requirePermission(auth, code);
@@ -242,7 +244,7 @@ export function registerExtendedOpsRoutes(app: FastifyInstance) {
     const rows = await query<any>(
       `select * from question where org_id=$1 and knowledge_point = any($2::text[])
        ${body.courseId ? 'and (course_id=$3 or course_id is null)' : ''}
-       order by random() limit $4`,
+       order by random() limit ${body.courseId ? '$4' : '$3'}`,
       body.courseId ? [req.auth.orgId, `{${body.knowledgePoints.join(',')}}`, body.courseId, body.count] : [req.auth.orgId, `{${body.knowledgePoints.join(',')}}`, body.count],
     );
     const html = `<html><head><meta charset="utf-8"><title>智能组卷</title><style>body{font-family:system-ui;max-width:760px;margin:32px auto;line-height:1.9}h1{font-size:20px}.q{margin:18px 0;padding-bottom:12px;border-bottom:1px dashed #ddd}</style></head><body><h1>${body.knowledgePoints.join(' / ')} 练习卷</h1><p>共 ${rows.length} 题 · 生成时间 ${new Date().toLocaleString('zh-CN')}</p>${rows.map((q, i) => `<div class="q"><b>${i + 1}. </b>${q.content}<div style="color:#94a3b8;font-size:12px;margin-top:6px">知识点：${q.knowledge_point} · 难度 ${q.difficulty}</div></div>`).join('')}<p style="margin-top:28px;color:#64748b">答案页：${rows.map((q, i) => `${i + 1}. ${q.answer ?? '略'}`).join('；')}</p></body></html>`;
@@ -675,14 +677,78 @@ export function registerExtendedOpsRoutes(app: FastifyInstance) {
       studentName = rows[0]?.name ?? '';
     }
     const kw = body.keywords ?? '课堂参与、作业完成、下一步建议';
+    const firstKw = kw.split(/[、,，]/)[0] || '课堂表现';
     const texts: Record<string, string> = {
-      comment: `${studentName || body.className || '孩子'}今天课堂参与积极，能主动回答问题，${kw.split('、')[0] ?? '练习'}完成质量较好。建议课后每天坚持 10 分钟巩固，下周我们会重点跟进计算准确率。`,
-      notice: `【课程通知】${body.className || '本班'}本周课程正常进行，请提前 10 分钟到校。带好练习册与水杯；如需请假请在家长端提交申请，我们会安排补课。`,
-      script: `家长您好，我是${studentName ? studentName + '的' : ''}课程老师。这周孩子${kw.split('、')[0] ?? '课堂表现'}不错，我们整理了三点反馈：1）课堂参与；2）作业完成；3）下周计划。您看今晚 8 点方便电话沟通 5 分钟吗？`,
+      comment: `【课堂点评】${studentName || body.className || '孩子'}今天课堂参与积极，能主动回答问题，${firstKw}完成质量较好。建议课后每天坚持 10 分钟巩固，下周我们会重点跟进计算准确率。`,
+      notice: `【课程通知】${body.className || '本班'}本周课程正常进行，请提前 10 分钟到校，带好练习册与水杯。如需请假请在家长端提交申请，我们会安排补课。`,
+      script: `家长您好，我是${studentName ? studentName + '的' : ''}课程老师。这周孩子${firstKw}表现不错，我整理了三点反馈：1）课堂参与度；2）作业完成质量；3）下周提升计划。您看今晚 8 点方便电话沟通 5 分钟吗？`,
     };
-    const text = texts[body.kind];
-    await log(req, 'ai.copy.generate', 'comment', body.studentId ?? null, { kind: body.kind });
-    return { kind: body.kind, text, editable: true, source: 'rule_template', studentName };
+    let text = texts[body.kind];
+    let source: 'llm' | 'rule_template' = 'rule_template';
+    let model: string | null = null;
+    try {
+      const cfg = await resolveLlmConfig(req.auth);
+      if (cfg.enabled) {
+        const label = body.kind === 'comment' ? '课堂点评' : body.kind === 'notice' ? '课程通知' : '家长沟通话术';
+        const r = await completeWithLlm(
+          {
+            system: `${cfg.persona}\n你只输出一段可直接发送的中文${label}，不要解释、不要 Markdown。语气：${body.tone ?? '亲切专业'}。`,
+            messages: [
+              {
+                role: 'user',
+                content: `学员：${studentName || '未指定'}；班级：${body.className || '未指定'}；关键词：${kw}。请写一段${label}，120 字以内。`,
+              },
+            ],
+            tools: [],
+          },
+          cfg,
+        );
+        if (r.text.trim()) {
+          text = r.text.trim();
+          source = 'llm';
+          model = cfg.model;
+        }
+      }
+    } catch (err) {
+      console.warn('[ai.copy] llm failed, fallback template', (err as Error).message);
+    }
+    await log(req, 'ai.copy.generate', 'comment', body.studentId ?? null, { kind: body.kind, source });
+    return { kind: body.kind, text, editable: true, source, model, studentName };
+  });
+
+  app.post('/api/ops/ai/copy/send', { preHandler: app.authenticate }, async (req) => {
+    const body = z
+      .object({
+        studentId: z.string().uuid(),
+        kind: z.enum(['comment', 'notice', 'script']).default('comment'),
+        text: z.string().min(2).max(1000),
+        channel: z.enum(['message', 'notification']).default('message'),
+      })
+      .parse(req.body ?? {});
+    const st = await query<any>(`select id, name, parent_user_id from student where org_id=$1 and id=$2`, [req.auth.orgId, body.studentId]);
+    if (!st[0]) throw new NotFoundError('学员不存在');
+    if (body.channel === 'message') {
+      await query(
+        `insert into parent_message (org_id, student_id, parent_user_id, direction, content, status, replied_by)
+         values ($1,$2,$3,'outbound',$4,'closed',$5)`,
+        [req.auth.orgId, body.studentId, st[0].parent_user_id ?? null, body.text, req.auth.userId],
+      );
+    }
+    if (st[0].parent_user_id) {
+      await query(
+        `insert into notification (org_id, user_id, kind, title, body, payload, channel, dedupe_key)
+         values ($1,$2,'message','老师发来一条新消息',$3,$4,'in_app',$5) on conflict do nothing`,
+        [
+          req.auth.orgId,
+          st[0].parent_user_id,
+          body.text,
+          JSON.stringify({ studentId: body.studentId, kind: body.kind }),
+          `ai-copy:${body.studentId}:${Date.now()}`,
+        ],
+      );
+    }
+    await log(req, 'ai.copy.send', 'student', body.studentId, { kind: body.kind, channel: body.channel });
+    return { ok: true, studentId: body.studentId, channel: body.channel, delivered: Boolean(st[0].parent_user_id) };
   });
 
   app.get('/api/ops/fallback-options', { preHandler: app.authenticate }, async (req) => {
@@ -926,18 +992,47 @@ export function registerExtendedOpsRoutes(app: FastifyInstance) {
     const qs = z.object({ code: z.string().min(1), state: z.string().optional() }).parse(req.query);
     const cfg = await query<any>(`select * from wecom_config where status='enabled' limit 1`);
     if (!cfg[0]) throw new NotFoundError('企业微信未配置');
+    let targetUserId: string | null = null;
+    let via = 'wecom-mock';
     if (!qs.code.startsWith('mock-')) {
-      return { configured: true, message: '已收到企微授权 code，生产环境需用 Secret 换取 userid 后签发会话', code: qs.code };
+      if (!cfg[0].secret) throw new AppError('VALIDATION_FAILED', '企业微信 Secret 未配置，无法用 code 换取 userid', 400);
+      const tokenRes = await fetch(
+        `https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid=${encodeURIComponent(String(cfg[0].corp_id))}&corpsecret=${encodeURIComponent(String(cfg[0].secret))}`,
+        { signal: AbortSignal.timeout(6000) },
+      );
+      const tokenJson: any = await tokenRes.json().catch(() => ({}));
+      if (!tokenJson.access_token) {
+        throw new AppError('INTERNAL', `企微 access_token 获取失败：${tokenJson.errmsg ?? '未知错误'}`, 502);
+      }
+      const userRes = await fetch(
+        `https://qyapi.weixin.qq.com/cgi-bin/auth/getuserinfo?access_token=${encodeURIComponent(String(tokenJson.access_token))}&code=${encodeURIComponent(qs.code)}`,
+        { signal: AbortSignal.timeout(6000) },
+      );
+      const userJson: any = await userRes.json().catch(() => ({}));
+      const userid = userJson.userid ?? userJson.UserId ?? null;
+      if (!userid) throw new AppError('INTERNAL', `企微免登失败：${userJson.errmsg ?? '未返回 userid'}`, 502);
+      const matched = await query<any>(`select id from app_user where org_id=$1 and wecom_userid=$2 limit 1`, [cfg[0].org_id, userid]);
+      if (!matched[0]) throw new NotFoundError(`企微账号 ${userid} 尚未绑定系统用户`);
+      targetUserId = matched[0].id;
+      via = 'wecom-oauth';
     }
-    const admin = await query<any>(
-      `select u.id, u.name, u.org_id, o.name as org_name, o.code as org_code, r.code as role_key, r.name as role_name,
-              ur.scope, ur.campus_ids
-       from app_user u join org o on o.id=u.org_id join user_role ur on ur.user_id=u.id
-       join app_role r on r.id=ur.role_id where u.org_id=$1 and r.code='admin' limit 1`,
-      [cfg[0].org_id],
-    );
+    const admin = targetUserId
+      ? await query<any>(
+          `select u.id, u.name, u.org_id, o.name as org_name, o.code as org_code, r.code as role_key, r.name as role_name,
+                  ur.scope, ur.campus_ids
+           from app_user u join org o on o.id=u.org_id join user_role ur on ur.user_id=u.id
+           join app_role r on r.id=ur.role_id where u.id=$1 limit 1`,
+          [targetUserId],
+        )
+      : await query<any>(
+          `select u.id, u.name, u.org_id, o.name as org_name, o.code as org_code, r.code as role_key, r.name as role_name,
+                  ur.scope, ur.campus_ids
+           from app_user u join org o on o.id=u.org_id join user_role ur on ur.user_id=u.id
+           join app_role r on r.id=ur.role_id where u.org_id=$1 and r.code='admin' limit 1`,
+          [cfg[0].org_id],
+        );
     const u = admin[0];
-    if (!u) throw new NotFoundError('机构没有管理员账号');
+    if (!u) throw new NotFoundError('机构没有可登录账号');
     const permissions = await query<any>(
       `select distinct p.code from user_role ur join role_permission rp on rp.role_id=ur.role_id join permission p on p.id=rp.permission_id where ur.user_id=$1`,
       [u.id],
@@ -960,8 +1055,8 @@ export function registerExtendedOpsRoutes(app: FastifyInstance) {
       user: { id: u.id, name: u.name, roleKey: u.role_key, roleName: u.role_name, scope: u.scope, campusIds: u.campus_ids ?? [] },
       org: { id: u.org_id, name: u.org_name, code: u.org_code },
       permissions: permissions.map((p) => p.code),
-      demo: true,
-      via: 'wecom-mock',
+      demo: via === 'wecom-mock',
+      via,
     };
   });
 

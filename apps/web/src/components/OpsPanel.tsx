@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, type AuthInfo } from '../api';
 import Icon from './Icon';
+import ParityPanel from './ParityPanel';
 
-type Tab = 'overview' | 'growth' | 'finance' | 'academic' | 'comms' | 'platform';
+type Tab = 'overview' | 'growth' | 'finance' | 'academic' | 'comms' | 'platform' | 'parity';
 
 const TABS: Array<{ key: Tab; label: string }> = [
   { key: 'overview', label: '经营总览' },
@@ -11,6 +12,7 @@ const TABS: Array<{ key: Tab; label: string }> = [
   { key: 'academic', label: '教学教务' },
   { key: 'comms', label: '家校/审批' },
   { key: 'platform', label: '平台与开放' },
+  { key: 'parity', label: '对标补齐' },
 ];
 
 const money = (v: unknown) => `¥${Number(v ?? 0).toLocaleString('zh-CN')}`;
@@ -523,6 +525,10 @@ export default function OpsPanel({
                 />
               </Section>
             </div>
+          ) : null}
+
+          {tab === 'parity' ? (
+            <ParityPanel auth={auth} notify={notify} />
           ) : null}
 
           {tab === 'platform' ? (

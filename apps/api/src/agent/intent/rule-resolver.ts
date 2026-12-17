@@ -100,6 +100,28 @@ function matchNamed<T>(text: string, rows: T[], nameOf: (row: T) => string): T |
   return hits[0] ?? null;
 }
 
+/** 「李老师」这类称呼没有全名时，按姓氏匹配成员（M12-03 指代 + 指人） */
+function matchMemberLoose<T extends { name: string }>(text: string, rows: T[]): T | null {
+  const direct = matchNamed(text, rows, (r) => r.name);
+  if (direct) return direct;
+  const m = text.match(/([\u4e00-\u9fa5])老师/);
+  if (!m) return null;
+  return rows.filter((r) => r.name.startsWith(m[1])).sort((a, b) => a.name.length - b.name.length)[0] ?? null;
+}
+
+const REF_PRONOUN = /(他|她|它|刚才|刚刚|上面|上一条|上一位|那个|这个)/;
+
+/** 多轮指代：把「刚才那个线索/他」解析到上一轮工具结果（M12-03） */
+function referenceSlots(
+  text: string,
+  ref?: { tool: string; ids: string[] } | null,
+): Record<string, unknown> {
+  if (!ref || !ref.ids?.length || !REF_PRONOUN.test(text)) return {};
+  if (ref.tool.startsWith('lead')) return { leadId: ref.ids[0] };
+  if (ref.tool.startsWith('student')) return { __studentId: ref.ids[0] };
+  return {};
+}
+
 function matchCourse(text: string, courses: Array<{ id: string; name: string }>) {
   const t = norm(text);
   const exact = courses.find((c) => t.includes(norm(c.name)));
@@ -267,8 +289,8 @@ export function scoreIntent(text: string): { spec: IntentSpec; score: number } {
   return { spec: best, score: bestScore };
 }
 
-function baseSlots(text: string, data: Data): Record<string, unknown> {
-  const slots: Record<string, unknown> = {};
+function baseSlots(text: string, data: Data, lastResultRef?: { tool: string; ids: string[] } | null): Record<string, unknown> {
+  const slots: Record<string, unknown> = { ...referenceSlots(text, lastResultRef) };
   const phone = extractPhone(text);
   if (phone) slots.parentPhone = phone;
   if (hasTimeMarker(text)) {
@@ -374,7 +396,7 @@ function buildSlots(intent: string, text: string, data: Data, slotsIn: Record<st
       break;
     }
     case 'lead.assign': {
-      const member = matchNamed(text, data.members, (m) => m.name);
+      const member = matchMemberLoose(text, data.members);
       if (member) s.assigneeUserId = member.id;
       if (/公海|待认领/.test(text)) {
         const count = Number(text.match(/(\d+)\s*[条个]/)?.[1] ?? 3);
@@ -953,6 +975,7 @@ export async function resolveByRules(input: {
   auth: AuthContext;
   draft?: RuleDraft | null;
   taskIdHint?: string | null;
+  lastResultRef?: { tool: string; ids: string[] } | null;
 }): Promise<RuleResult> {
   const text = input.text.trim();
   const data = await loadData(input.auth);
@@ -979,7 +1002,7 @@ export async function resolveByRules(input: {
     return { intent: 'help', tool: 'help.commands', slots: {}, missing: [], confidence: score };
   }
 
-  const base = baseSlots(text, data);
+  const base = baseSlots(text, data, input.lastResultRef);
   const slots = buildSlots(spec.intent, text, data, base, input.taskIdHint ?? undefined);
   const missing = missingOf(spec.intent, slots);
   return { intent: spec.intent, tool: spec.tool, slots, missing, confidence: score };
