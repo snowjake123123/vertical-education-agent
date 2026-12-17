@@ -1,5 +1,5 @@
 import { query } from './client';
-import { initAll, resetDemo, seedDemo } from './init';
+import { applyMigrations, initAll, resetDemo, seedDemo } from './init';
 
 async function main() {
   const cmd = process.argv[2] ?? 'init';
@@ -9,6 +9,9 @@ async function main() {
   } else if (cmd === 'seed') {
     await seedDemo();
     console.log('[db] demo seed completed (idempotent)');
+  } else if (cmd === 'migrate') {
+    await applyMigrations();
+    console.log('[db] migrations applied (no demo seed)');
   } else {
     await initAll();
     console.log('[db] initialized');

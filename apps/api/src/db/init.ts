@@ -47,6 +47,17 @@ export async function initAll(): Promise<void> {
   await postSeedBackfill();
 }
 
+/** 私有化部署迁移：建表 + 幂等升级，不写入演示数据 */
+export async function applyMigrations(): Promise<void> {
+  await initDb();
+  const rows = await query<{ exists: boolean }>(
+    `select exists (select 1 from information_schema.tables where table_schema='public' and table_name='lead') as exists`,
+  );
+  if (!rows[0]?.exists) await resetSchema();
+  await exec(fs.readFileSync(UPGRADE_FILE, 'utf8'));
+  await postSeedBackfill();
+}
+
 export async function resetDemo(): Promise<void> {
   await resetSchema();
   await exec(fs.readFileSync(UPGRADE_FILE, 'utf8'));

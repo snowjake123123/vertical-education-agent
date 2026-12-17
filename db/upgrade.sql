@@ -443,3 +443,80 @@ create unique index if not exists shop_order_seat_uq on shop_order (seat_session
   where seat_session_id is not null and seat_no is not null and status <> 'cancelled';
 
 insert into schema_migration (version) values ('0010_b7_teaching_supplies') on conflict do nothing;
+
+-- ===========================================================================
+-- B8 生态与合规
+-- ===========================================================================
+create table if not exists ecosystem_config (
+  id         uuid primary key default gen_random_uuid(),
+  org_id     uuid not null references org(id) on delete cascade,
+  provider   text not null,
+  kind       text not null,
+  status     text not null default 'unconfigured'
+             constraint ecosystem_config_status_ck check (status in ('configured', 'unconfigured', 'disabled')),
+  config     jsonb not null default '{}'::jsonb,
+  secret     text,
+  updated_at timestamptz not null default now(),
+  constraint ecosystem_config_uq unique (org_id, provider)
+);
+
+create table if not exists ecosystem_event (
+  id           uuid primary key default gen_random_uuid(),
+  org_id       uuid not null references org(id) on delete cascade,
+  provider     text not null,
+  event_id     text not null,
+  event        text not null,
+  payload      jsonb not null default '{}'::jsonb,
+  status       text not null default 'accepted'
+               constraint ecosystem_event_status_ck check (status in ('accepted', 'duplicate', 'unconfigured', 'rejected')),
+  error        text,
+  created_at   timestamptz not null default now(),
+  constraint ecosystem_event_uq unique (provider, event_id)
+);
+create index if not exists ecosystem_event_org_time_idx on ecosystem_event (org_id, created_at desc);
+
+create table if not exists ecosystem_sync_run (
+  id         uuid primary key default gen_random_uuid(),
+  org_id     uuid not null references org(id) on delete cascade,
+  provider   text not null,
+  status     text not null default 'unconfigured'
+             constraint ecosystem_sync_status_ck check (status in ('unconfigured', 'not_implemented', 'success', 'failed', 'running')),
+  fetched    integer not null default 0,
+  created    integer not null default 0,
+  updated    integer not null default 0,
+  detail     jsonb not null default '{}'::jsonb,
+  created_by uuid references app_user(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists insurance_policy (
+  id          uuid primary key default gen_random_uuid(),
+  org_id      uuid not null references org(id) on delete cascade,
+  student_id  uuid not null references student(id) on delete cascade,
+  provider    text not null default 'unconfigured',
+  plan        text not null,
+  amount      numeric(12, 2) not null default 0,
+  policy_no   text,
+  external_id text,
+  status      text not null default 'draft'
+              constraint insurance_policy_status_ck check (status in ('draft', 'submitted', 'active', 'cancelled')),
+  created_by  uuid references app_user(id) on delete set null,
+  created_at  timestamptz not null default now()
+);
+
+create table if not exists competition_certificate (
+  id             uuid primary key default gen_random_uuid(),
+  org_id         uuid not null references org(id) on delete cascade,
+  student_id     uuid not null references student(id) on delete cascade,
+  competition    text not null,
+  level          text,
+  rank           text,
+  certificate_no text not null,
+  external_id    text,
+  status         text not null default 'issued'
+                 constraint competition_certificate_status_ck check (status in ('issued', 'revoked')),
+  issued_at      timestamptz not null default now(),
+  created_by     uuid references app_user(id) on delete set null
+);
+
+insert into schema_migration (version) values ('0011_b8_ecosystem') on conflict do nothing;
