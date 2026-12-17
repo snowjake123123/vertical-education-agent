@@ -165,6 +165,14 @@ describe('B6 收费增值', () => {
   });
 
   it('课前/欠费提醒：真实执行记录、站内通知、重复运行去重，外部通道标注 simulated', async () => {
+    // 固定造一节 2 小时后的课，避免依赖演示课次的时间点（晚于 15:00 运行时无未来课）
+    await query(
+      `insert into class_schedule (id, org_id, campus_id, class_group_id, course_id, teacher_id, start_at, end_at, room, status)
+       values ('00000000-0000-0000-0000-000000001399',$1,'00000000-0000-0000-0000-000000000101','00000000-0000-0000-0000-000000000701',
+         '00000000-0000-0000-0000-000000000601','00000000-0000-0000-0000-000000000205',now() + interval '2 hours',now() + interval '3 hours','A101','scheduled')
+       on conflict (id) do nothing`,
+      [ORG],
+    );
     const preview = await api('GET', '/api/ops/reminders/preview?kind=class&hours=48');
     expect(preview.statusCode).toBe(200);
     expect(preview.json().count).toBeGreaterThan(0);
