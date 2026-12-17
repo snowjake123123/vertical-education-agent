@@ -6,7 +6,7 @@ import type { AuthContext } from '../../shared/permissions';
 import { ForbiddenError, NotFoundError, ConflictError, AppError } from '../../shared/errors';
 import { maskPhone } from '../../shared/text';
 import { getTool } from '../../agent/tools/registry';
-import { auditRest, checkinToken, opsOverview, PUBLIC_BASE_URL, qrSvg, requirePermission, verifyApiKey } from './service';
+import { auditRest, checkinToken, opsOverview, PUBLIC_BASE_URL, qrSvg, recordChange, requirePermission, verifyApiKey } from './service';
 import { EVENT_CATALOG } from '../push/webhook';
 import { env } from '../../config/env';
 
@@ -390,22 +390,8 @@ export function registerExtendedOpsRoutes(app: FastifyInstance) {
   app.get('/api/ops/profitability', { preHandler: app.authenticate }, async (req) => {
     guard(req.auth, 'report:read');
     const month = String((req.query as any)?.month ?? new Date().toISOString().slice(0, 7));
-    const classes = await query<any>(
-      `select cg.id, cg.name, co.name as course_name, ca.name as campus_name,
-              coalesce((select sum(p.amount) from payment p join student st on st.id=p.student_id
-                        where st.class_group_id=cg.id and p.direction='receipt' and to_char(p.paid_at,'YYYY-MM')=$2),0)::numeric as revenue,
-              coalesce((select count(*)::int from class_attendance a where a.class_group_id=cg.id
-                        and a.status='present' and to_char(a.class_date,'YYYY-MM')=$2),0) as lessons
-       from class_group cg left join course co on co.id=cg.course_id left join campus ca on ca.id=cg.campus_id
-       where cg.org_id=$1 order by revenue desc`,
-      [req.auth.orgId, month],
-    );
-    const rate = 160;
-    const items = classes.map((c) => {
-      const cost = Number(c.lessons) * rate;
-      return { ...c, revenue: Number(c.revenue), cost, profit: Number(c.revenue) - cost, margin: Number(c.revenue) ? Number((((Number(c.revenue) - cost) / Number(c.revenue)) * 100).toFixed(1)) : 0 };
-    });
-    return { month, items };
+    const { computeClassProfit } = await import('./b4');
+    return computeClassProfit(req.auth.orgId, month);
   });
 
   // ============================================================ 收费方案 / 订单 / 退费
@@ -961,6 +947,15 @@ export function registerExtendedOpsRoutes(app: FastifyInstance) {
       return { applied: false, reason: '审批被驳回' };
     });
     await log(req, 'ops.approval.decide', 'finance', id, { status: next, type: a.rtype, applied: next === 'approved', effect });
+    if (next === 'approved' && effect.applied) {
+      await recordChange({
+        auth: req.auth,
+        entityType: 'approval_request',
+        entityId: id,
+        action: `execute_${a.rtype}`,
+        after: { effect, approver: req.auth.userId },
+      });
+    }
     return { ok: true, id, status: next, applied: next === 'approved', effect };
   });
 

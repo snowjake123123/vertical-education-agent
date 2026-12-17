@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import { env } from '../../config/env';
+import { computeUnifiedMetrics, METRIC_DEFINITIONS } from './b4';
 import { query, withTx } from '../../db/client';
 import type { AuthContext } from '../../shared/permissions';
 import { ForbiddenError, NotFoundError, ConflictError, AppError } from '../../shared/errors';
@@ -255,6 +256,7 @@ export interface OpsOverview {
   alerts: Array<{ kind: string; title: string; detail: string; count: number }>;
   lowLessons: Array<Record<string, unknown>>;
   expiringContracts: Array<Record<string, unknown>>;
+  metricDefinitions?: Record<string, string>;
 }
 
 export async function opsOverview(auth: AuthContext, month?: string, campusId?: string | null): Promise<OpsOverview> {
@@ -416,20 +418,22 @@ export async function opsOverview(auth: AuthContext, month?: string, campusId?: 
   const payroll = Number(payrollRows[0]?.payroll ?? 0);
   const expiring = Number(contractRows[0]?.expiring ?? 0);
   const active = Number(studentRows[0]?.active ?? 0);
-  const renewalBase = active + expiring;
-  const renewalRate = renewalBase ? Number(((active / renewalBase) * 100).toFixed(1)) : 0;
+  // 看板与报表统一口径（B4）：转化率/收入/课消率/续费率/出勤率共用 computeUnifiedMetrics
+  const monthEnd = new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)), 0).getDate();
+  const unified = await computeUnifiedMetrics(auth.orgId, `${m}-01`, `${m}-${String(monthEnd).padStart(2, '0')}`).catch(() => null);
 
   return {
     period: { month: m, start: `${m}-01`, end: `${m}-28` },
+    metricDefinitions: METRIC_DEFINITIONS,
     kpis: {
       leads,
       trials,
       attended,
-      conversionRate: leads ? Number(((converted / leads) * 100).toFixed(1)) : 0,
-      attendanceRate: totalAtt ? Number(((present / totalAtt) * 100).toFixed(1)) : 0,
-      consumptionRate: lessonTotal ? Number(((lessonUsed / lessonTotal) * 100).toFixed(1)) : 0,
-      renewalRate,
-      revenue,
+      conversionRate: unified?.conversionRate ?? (leads ? Number(((converted / leads) * 100).toFixed(1)) : 0),
+      attendanceRate: unified?.attendanceRate ?? (totalAtt ? Number(((present / totalAtt) * 100).toFixed(1)) : 0),
+      consumptionRate: unified?.lessonRate ?? (lessonTotal ? Number(((lessonUsed / lessonTotal) * 100).toFixed(1)) : 0),
+      renewalRate: unified?.renewalRate ?? 0,
+      revenue: unified?.revenue ?? revenue,
       outstanding: Number(billRows[0]?.outstanding ?? 0),
       due: Number(billRows[0]?.due ?? 0),
       paid: Number(billRows[0]?.paid ?? 0),
