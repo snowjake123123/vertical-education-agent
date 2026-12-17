@@ -74,3 +74,23 @@ export function todayDate(): string {
   const p = shanghaiParts();
   return `${p.y}-${pad2(p.m)}-${pad2(p.d)}`;
 }
+
+/**
+ * 跟进正文清洗：去掉从问句里硬切出来的残片（如「的招生招生活动」），
+ * 保留原始输入由调用方单独入库，页面与卡片只展示清洗后的正文。
+ */
+export function cleanFollowupText(raw: string): string {
+  let text = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  // 去掉整段以「的/了吗/呢」开头的残片，例如「，的招生招生活动」
+  text = text
+    .split(/(?<=[，。！？；,.!?;])/)
+    .filter((seg) => !/^[，。！？；,.!?;]?\s*(的|了吗|呢|吧|啊)/.test(seg.trim()))
+    .join('');
+  // 句尾残留「的XX活动」「的招生招生活动」直接裁掉
+  text = text.replace(/[，,、\s]*的[\u4e00-\u9fa5A-Za-z0-9]{1,12}(活动|课程|事情|问题)?[。！？!?]?$/g, '');
+  // 连续重复短语去重（招生招生活动 → 招生活动）
+  text = text.replace(/([\u4e00-\u9fa5]{2,4})\1+/g, '$1');
+  text = text.replace(/[，,、\s]+$/g, '').trim();
+  return text || String(raw ?? '').trim();
+}

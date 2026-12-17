@@ -400,25 +400,62 @@ async function authForUser(row: {
   };
 }
 
-export async function runDigestAll(): Promise<{ users: number; sent: number; skipped: number }> {
-  const users = await query<any>(
+export async function runDigestAll(
+  trigger: 'manual' | 'schedule' | 'retry' = 'manual',
+  onlyUserIds?: string[],
+): Promise<{ runId: string; users: number; sent: number; skipped: number; failed: number; detail: Array<Record<string, unknown>> }> {
+  const run = (
+    await query<{ id: string }>(`insert into digest_run (trigger, status) values ($1,'running') returning id`, [trigger])
+  )[0];
+  const userRows = await query<any>(
     `select distinct u.id, u.name, u.org_id, r.code as role_key, r.name as role_name, ur.scope, ur.campus_ids
      from app_user u join user_role ur on ur.user_id=u.id join app_role r on r.id=ur.role_id
-     where u.status='active' and r.code in ('admin','principal','consultant','teacher','parent')`,
+     left join digest_subscription ds on ds.user_id=u.id
+     where u.status='active' and r.code in ('admin','principal','consultant','teacher','parent')
+       and coalesce(ds.enabled, true) = true
+       and ($1::uuid[] is null or u.id = any($1::uuid[]))`,
+    [onlyUserIds?.length ? `{${onlyUserIds.join(',')}}` : null],
   );
   let sent = 0;
   let skipped = 0;
-  for (const u of users) {
+  let failed = 0;
+  const detail: Array<Record<string, unknown>> = [];
+  for (const u of userRows) {
     try {
       const auth = await authForUser(u);
       const r = await runDigestForUser(auth);
-      if (r.skipped) skipped++;
-      else sent++;
-    } catch {
-      skipped++;
+      if (r.skipped) {
+        skipped++;
+        detail.push({ userId: u.id, name: u.name, status: 'skipped', reason: '今日无待办' });
+      } else {
+        sent++;
+        detail.push({ userId: u.id, name: u.name, status: 'sent', sessionId: r.sessionId, messageId: r.messageId });
+      }
+    } catch (err) {
+      failed++;
+      detail.push({ userId: u.id, name: u.name, status: 'failed', error: (err as Error).message });
     }
   }
-  return { users: users.length, sent, skipped };
+  const status = failed === 0 ? 'success' : sent + skipped > 0 ? 'partial' : 'failed';
+  await query(
+    `update digest_run set status=$1, users=$2, sent=$3, skipped=$4, failed=$5, detail=$6, finished_at=now() where id=$7`,
+    [status, userRows.length, sent, skipped, failed, JSON.stringify(detail), run.id],
+  );
+  return { runId: run.id, users: userRows.length, sent, skipped, failed, detail };
+}
+
+/** 重跑某次简报中失败的用户，并保留原运行记录可追溯 */
+export async function retryDigestRun(runId: string) {
+  const rows = await query<any>(`select * from digest_run where id=$1`, [runId]);
+  const run = rows[0];
+  if (!run) return null;
+  const failedIds = (Array.isArray(run.detail) ? run.detail : [])
+    .filter((d: any) => d.status === 'failed')
+    .map((d: any) => d.userId)
+    .filter(Boolean);
+  if (!failedIds.length) return { retried: 0, runId: null, sourceRunId: runId };
+  const result = await runDigestAll('retry', failedIds);
+  return { retried: failedIds.length, sourceRunId: runId, ...result };
 }
 
 export { listMyOpenTasks };

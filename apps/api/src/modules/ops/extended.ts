@@ -6,7 +6,7 @@ import type { AuthContext } from '../../shared/permissions';
 import { ForbiddenError, NotFoundError, ConflictError, AppError } from '../../shared/errors';
 import { maskPhone } from '../../shared/text';
 import { getTool } from '../../agent/tools/registry';
-import { auditRest, checkinToken, opsOverview, PUBLIC_BASE_URL, qrSvg, requirePermission, verifyApiKey } from './service';
+import { auditRest, checkinToken, opsOverview, PUBLIC_BASE_URL, qrSvg, recordChange, requirePermission, verifyApiKey } from './service';
 import { EVENT_CATALOG } from '../push/webhook';
 import { env } from '../../config/env';
 import { completeWithLlm } from '../../agent/llm/provider';
@@ -36,6 +36,114 @@ async function parentStudent(auth: AuthContext, studentId?: string) {
   );
   if (!rows[0]) throw new ForbiddenError('SCOPE_DENIED', '只能查看本人子女的数据');
   return rows[0];
+}
+
+/** 终审通过后的下游执行器：退款/折扣/调价/转班真正生效并返回执行明细 */
+async function applyApprovalEffect(tx: { query<T = any>(sql: string, params?: unknown[]): Promise<T[]> }, auth: AuthContext, a: any) {
+  let payload: Record<string, any> = {};
+  try {
+    payload = typeof a.payload === 'string' ? JSON.parse(a.payload) : (a.payload ?? {});
+  } catch {
+    payload = {};
+  }
+  const studentId: string | null = payload.studentId ?? null;
+  if (!studentId) return { applied: false, reason: '审批 payload 缺少 studentId' };
+  const student = (await tx.query<any>(`select * from student where org_id=$1 and id=$2`, [auth.orgId, studentId]))[0];
+  if (!student) return { applied: false, reason: '学员不存在' };
+
+  if (a.rtype === 'refund') {
+    const amount = Number(payload.amount ?? 0);
+    if (!(amount > 0)) throw new ConflictError('退款金额无效');
+    let billId: string | null = payload.billId ?? null;
+    if (billId) {
+      const bill = (await tx.query<any>(`select * from finance_bill where org_id=$1 and id=$2 and student_id=$3`, [auth.orgId, billId, studentId]))[0];
+      if (!bill) throw new NotFoundError('关联账单不存在');
+      if (Number(bill.amount_paid) <= 0) throw new ConflictError('该账单尚未收款，不能退款');
+      if (amount > Number(bill.amount_paid)) throw new ConflictError('退款金额超过账单已收金额');
+      const nextPaid = Number(bill.amount_paid) - amount;
+      await tx.query(
+        `update finance_bill set amount_paid=$1,
+           status=case when $1::numeric <= 0 then 'refunded' when $1::numeric < amount_due then 'partial' else 'paid' end,
+           updated_at=now() where id=$2 and org_id=$3`,
+        [nextPaid, billId, auth.orgId],
+      );
+      await tx.query(
+        `update enrollment_order set paid_amount=greatest(0, paid_amount-$1),
+           status=case when paid_amount-$1 <= 0 then 'cancelled'
+                       when paid_amount-$1 < final_amount then 'partial' else 'paid' end
+         where org_id=$2 and bill_id=$3`,
+        [amount, auth.orgId, billId],
+      );
+    }
+    await tx.query(
+      `insert into payment (org_id, student_id, bill_id, direction, amount, method, operator_id, note)
+       values ($1,$2,$3,'refund',$4,'other',$5,'集团终审退款生效')`,
+      [auth.orgId, studentId, billId, amount, auth.userId],
+    );
+    return { applied: true, rtype: 'refund', amount, billId };
+  }
+
+  if (a.rtype === 'discount' || a.rtype === 'price_adjust') {
+    const bill = payload.billId
+      ? (await tx.query<any>(`select * from finance_bill where org_id=$1 and id=$2 and student_id=$3`, [auth.orgId, payload.billId, studentId]))[0]
+      : (
+          await tx.query<any>(
+            `select * from finance_bill where org_id=$1 and student_id=$2 and status in ('unpaid','partial')
+             order by due_date asc nulls last limit 1`,
+            [auth.orgId, studentId],
+          )
+        )[0];
+    if (!bill) throw new ConflictError('该学员没有可调整的账单');
+    const nextDue =
+      a.rtype === 'price_adjust'
+        ? payload.newAmount !== undefined
+          ? Number(payload.newAmount)
+          : Math.max(0, Number(bill.amount_due) + Number(payload.amountDelta ?? 0))
+        : Math.max(0, Number(bill.amount_due) - Number(payload.amount ?? 0));
+    if (!(nextDue >= 0)) throw new ConflictError('调整后金额无效');
+    await tx.query(
+      `update finance_bill set amount_due=$1,
+         status=case when amount_paid >= $1::numeric then 'paid' when amount_paid > 0 then 'partial' else 'unpaid' end,
+         updated_at=now() where id=$2 and org_id=$3`,
+      [nextDue, bill.id, auth.orgId],
+    );
+    return { applied: true, rtype: a.rtype, billId: bill.id, fromAmount: Number(bill.amount_due), toAmount: nextDue };
+  }
+
+  const toClassGroupId = payload.toClassGroupId ?? null;
+  if (!toClassGroupId) throw new ConflictError('转班审批缺少 toClassGroupId');
+  const klass = (await tx.query<any>(`select * from class_group where org_id=$1 and id=$2`, [auth.orgId, toClassGroupId]))[0];
+  if (!klass) throw new NotFoundError('目标班级不存在');
+  const priceDiff = Number(payload.priceDiff ?? 0);
+  let billId: string | null = null;
+  if (priceDiff > 0) {
+    billId = (
+      await tx.query<any>(
+        `insert into finance_bill (org_id, student_id, title, amount_due, status, due_date, created_by)
+         values ($1,$2,$3,$4,'unpaid',current_date+7,$5) returning id`,
+        [auth.orgId, studentId, `集团审批转班补差价 → ${klass.name}`, priceDiff, auth.userId],
+      )
+    )[0].id;
+  }
+  await tx.query(
+    `insert into transfer_record (org_id, student_id, from_class_group_id, to_class_group_id, price_diff, bill_id, status, created_by)
+     values ($1,$2,$3,$4,$5,$6,'done',$7)`,
+    [auth.orgId, studentId, student.class_group_id, toClassGroupId, priceDiff, billId, auth.userId],
+  );
+  // 转班历史：关闭原班级区间并写入新班级，历史毛利按收款时的班级快照追溯
+  await tx.query(
+    `update student_class_history set ended_at=now(), reason=coalesce(reason,'集团终审转班')
+     where org_id=$1 and student_id=$2 and ended_at is null`,
+    [auth.orgId, studentId],
+  );
+  await tx.query(
+    `insert into student_class_history (org_id, student_id, class_group_id, reason, created_by)
+     values ($1,$2,$3,'集团终审转班',$4)`,
+    [auth.orgId, studentId, toClassGroupId, auth.userId],
+  );
+  await tx.query(`update student set class_group_id=$1, updated_at=now() where id=$2 and org_id=$3`, [toClassGroupId, studentId, auth.orgId]);
+  await tx.query(`update student_course set class_group_id=$1 where org_id=$2 and student_id=$3 and status='active'`, [toClassGroupId, auth.orgId, studentId]);
+  return { applied: true, rtype: 'transfer', toClassGroupId, priceDiff, billId };
 }
 
 export function registerExtendedOpsRoutes(app: FastifyInstance) {
@@ -295,22 +403,8 @@ export function registerExtendedOpsRoutes(app: FastifyInstance) {
   app.get('/api/ops/profitability', { preHandler: app.authenticate }, async (req) => {
     guard(req.auth, 'report:read');
     const month = String((req.query as any)?.month ?? new Date().toISOString().slice(0, 7));
-    const classes = await query<any>(
-      `select cg.id, cg.name, co.name as course_name, ca.name as campus_name,
-              coalesce((select sum(p.amount) from payment p join student st on st.id=p.student_id
-                        where st.class_group_id=cg.id and p.direction='receipt' and to_char(p.paid_at,'YYYY-MM')=$2),0)::numeric as revenue,
-              coalesce((select count(*)::int from class_attendance a where a.class_group_id=cg.id
-                        and a.status='present' and to_char(a.class_date,'YYYY-MM')=$2),0) as lessons
-       from class_group cg left join course co on co.id=cg.course_id left join campus ca on ca.id=cg.campus_id
-       where cg.org_id=$1 order by revenue desc`,
-      [req.auth.orgId, month],
-    );
-    const rate = 160;
-    const items = classes.map((c) => {
-      const cost = Number(c.lessons) * rate;
-      return { ...c, revenue: Number(c.revenue), cost, profit: Number(c.revenue) - cost, margin: Number(c.revenue) ? Number((((Number(c.revenue) - cost) / Number(c.revenue)) * 100).toFixed(1)) : 0 };
-    });
-    return { month, items };
+    const { computeClassProfit } = await import('./b4');
+    return computeClassProfit(req.auth.orgId, month);
   });
 
   // ============================================================ 收费方案 / 订单 / 退费
@@ -436,26 +530,98 @@ export function registerExtendedOpsRoutes(app: FastifyInstance) {
     const rows = await query<any>(`select * from refund_request where org_id=$1 and id=$2`, [req.auth.orgId, id]);
     const r = rows[0];
     if (!r) throw new NotFoundError('退费申请不存在');
-    if (r.status !== 'pending') throw new ConflictError('该退费申请已处理');
-    await withTx(async (tx) => {
+    if (r.status !== 'pending') {
+      if (r.status === 'refunded') return { ok: true, refundId: id, status: 'refunded', amount: Number(r.amount), replayed: true };
+      throw new ConflictError('该退费申请已处理');
+    }
+    const amount = Number(r.amount);
+    let bill: any = null;
+    if (r.bill_id) {
+      bill = (await query<any>(`select * from finance_bill where org_id=$1 and id=$2`, [req.auth.orgId, r.bill_id]))[0];
+      if (!bill) throw new NotFoundError('退费关联账单不存在');
+      if (Number(bill.amount_paid) <= 0) throw new ConflictError('该账单尚未收款，不能退款');
+      if (amount > Number(bill.amount_paid)) throw new ConflictError('退款金额超过账单已收金额');
+    }
+    const result = await withTx(async (tx) => {
       await tx.query(`update refund_request set status='refunded', approved_by=$1, decided_at=now() where id=$2`, [req.auth.userId, id]);
       await tx.query(
         `insert into payment (org_id, student_id, bill_id, direction, amount, method, operator_id, note)
          values ($1,$2,$3,'refund',$4,'other',$5,'退费审批通过')`,
-        [req.auth.orgId, r.student_id, r.bill_id, r.amount, req.auth.userId],
+        [req.auth.orgId, r.student_id, r.bill_id, amount, req.auth.userId],
       );
-      if (r.bill_id) {
+      if (bill) {
+        const nextPaid = Number(bill.amount_paid) - amount;
         await tx.query(
-          `update finance_bill set amount_paid=greatest(0, amount_paid-$1),
-             status=case when amount_paid-$1 <= 0 then 'refunded'
-                         when amount_paid-$1 < amount_due then 'partial' else 'paid' end,
-             updated_at=now() where id=$2`,
-          [r.amount, r.bill_id],
+          `update finance_bill set amount_paid=$1,
+             status=case when $1::numeric <= 0 then 'refunded' when $1::numeric < amount_due then 'partial' else 'paid' end,
+             updated_at=now() where id=$2 and org_id=$3`,
+          [nextPaid, bill.id, req.auth.orgId],
+        );
+        await tx.query(
+          `update enrollment_order set paid_amount=greatest(0, paid_amount-$1),
+             status=case when paid_amount-$1 <= 0 then 'cancelled'
+                         when paid_amount-$1 < final_amount then 'partial' else 'paid' end
+           where org_id=$2 and bill_id=$3`,
+          [amount, req.auth.orgId, bill.id],
         );
       }
+
+      // 回冲课时：优先按账单关联订单的课程/方案推导单价，其次按课程课时包
+      const order = bill
+        ? (await tx.query<any>(`select * from enrollment_order where org_id=$1 and bill_id=$2 limit 1`, [req.auth.orgId, bill.id]))[0]
+        : null;
+      const account = (
+        await tx.query<any>(
+          `select * from student_course where org_id=$1 and student_id=$2 and status='active'
+             ${order?.course_id ? 'and course_id=$3' : ''}
+           order by expires_at asc nulls last limit 1`,
+          order?.course_id ? [req.auth.orgId, r.student_id, order.course_id] : [req.auth.orgId, r.student_id],
+        )
+      )[0];
+      let unitPrice = 0;
+      if (order?.plan_id) {
+        const plan = (await tx.query<any>(`select price, lessons from charge_plan where id=$1`, [order.plan_id]))[0];
+        if (plan && Number(plan.lessons) > 0) unitPrice = Number(plan.price) / Number(plan.lessons);
+      }
+      if (!unitPrice && account?.course_id) {
+        const plan = (
+          await tx.query<any>(`select price, lessons from charge_plan where org_id=$1 and course_id=$2 and status='active' order by lessons limit 1`, [
+            req.auth.orgId,
+            account.course_id,
+          ])
+        )[0];
+        if (plan && Number(plan.lessons) > 0) unitPrice = Number(plan.price) / Number(plan.lessons);
+        if (!unitPrice) {
+          const course = (await tx.query<any>(`select price from course where org_id=$1 and id=$2`, [req.auth.orgId, account.course_id]))[0];
+          if (course) unitPrice = Number(course.price) / 30;
+        }
+      }
+      let refundedLessons = 0;
+      if (account && unitPrice > 0) {
+        const n = Math.min(Number(account.remaining_lessons), Math.floor(amount / unitPrice));
+        if (n > 0) {
+          await tx.query(
+            `update student_course set used_lessons=greatest(0, used_lessons-$1),
+               remaining_lessons=remaining_lessons-$1, updated_at=now() where id=$2`,
+            [n, account.id],
+          );
+          await tx.query(
+            `insert into lesson_consumption (org_id, student_id, student_course_id, lessons, type, note, created_by)
+             values ($1,$2,$3,$4,'refund','退费审批通过，按金额回冲课时',$5)`,
+            [req.auth.orgId, r.student_id, account.id, -n, req.auth.userId],
+          );
+          refundedLessons = n;
+        }
+      }
+      return { refundedLessons, unitPrice: Number(unitPrice.toFixed(2)) };
     });
-    await log(req, 'finance.refund.approve', 'finance', id, { amount: Number(r.amount), studentId: r.student_id });
-    return { ok: true, refundId: id, status: 'refunded', amount: Number(r.amount) };
+    await log(req, 'finance.refund.approve', 'finance', id, {
+      amount,
+      studentId: r.student_id,
+      billId: r.bill_id,
+      ...result,
+    });
+    return { ok: true, refundId: id, status: 'refunded', amount, billId: r.bill_id, ...result };
   });
 
   app.post('/api/ops/refunds/:id/reject', { preHandler: app.authenticate }, async (req) => {
@@ -569,18 +735,57 @@ export function registerExtendedOpsRoutes(app: FastifyInstance) {
     await withTx(async (tx) => {
       await tx.query(`update leave_request set status=$1, decided_by=$2, decided_at=now() where id=$3`, [body.approve ? 'approved' : 'rejected', req.auth.userId, id]);
       if (body.approve && lr.schedule_id) {
-        const sch = await tx.query<any>(`select * from class_schedule where id=$1`, [lr.schedule_id]);
-        const s = await tx.query<any>(`select * from student where id=$1`, [lr.student_id]);
+        const sch = await tx.query<any>(`select * from class_schedule where id=$1 and org_id=$2`, [lr.schedule_id, req.auth.orgId]);
+        const s = await tx.query<any>(`select * from student where id=$1 and org_id=$2`, [lr.student_id, req.auth.orgId]);
         if (sch[0] && s[0]) {
+          const classDate = new Date(sch[0].start_at).toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+          const existed = (
+            await tx.query<any>(`select * from class_attendance where class_schedule_id=$1 and student_id=$2`, [lr.schedule_id, lr.student_id])
+          )[0];
+          if (existed && ['present', 'absent'].includes(existed.status)) {
+            // 已点名（到场/缺席）不覆盖，也不回冲课时，只保留请假审批结果
+            await tx.query(`update leave_request set status='approved', decided_by=$1, decided_at=now(), reason=coalesce(reason,'')||'（已点名，未覆盖考勤）' where id=$2`, [
+              req.auth.userId,
+              id,
+            ]);
+            return;
+          }
           await tx.query(
             `insert into class_attendance (org_id, campus_id, class_group_id, class_schedule_id, student_id, teacher_id, class_date, status, lesson_units, note, created_by)
-             values ($1,$2,$3,$4,$5,$6,current_date,'leave',1,$7,$8)
-             on conflict (class_schedule_id, student_id) do update set status='leave', note=excluded.note`,
-            [req.auth.orgId, sch[0].campus_id, sch[0].class_group_id, sch[0].id, lr.student_id, sch[0].teacher_id, body.note ?? '家长请假审批通过', req.auth.userId],
+             values ($1,$2,$3,$4,$5,$6,$7::date,'leave',1,$8,$9)
+             on conflict (class_schedule_id, student_id) do update set status='leave', class_date=excluded.class_date, note=excluded.note`,
+            [req.auth.orgId, sch[0].campus_id, sch[0].class_group_id, sch[0].id, lr.student_id, sch[0].teacher_id, classDate, body.note ?? '家长请假审批通过', req.auth.userId],
           );
+          const already = (
+            await tx.query<any>(
+              `select id from lesson_consumption where org_id=$1 and student_id=$2 and schedule_id=$3 and type='refund' limit 1`,
+              [req.auth.orgId, lr.student_id, lr.schedule_id],
+            )
+          )[0];
+          if (!already) {
+            const account = (
+              await tx.query<any>(
+                `select * from student_course where org_id=$1 and student_id=$2 and status='active'
+                   ${sch[0].course_id ? 'and course_id=$3' : ''}
+                 order by expires_at asc nulls last limit 1`,
+                sch[0].course_id ? [req.auth.orgId, lr.student_id, sch[0].course_id] : [req.auth.orgId, lr.student_id],
+              )
+            )[0];
+            if (account) {
+              await tx.query(
+                `update student_course set used_lessons=greatest(0, used_lessons-1), remaining_lessons=remaining_lessons+1, updated_at=now() where id=$1`,
+                [account.id],
+              );
+              await tx.query(
+                `insert into lesson_consumption (org_id, student_id, student_course_id, schedule_id, lessons, type, note, created_by)
+                 values ($1,$2,$3,$4,-1,'refund','请假审批通过，课时回冲',$5)`,
+                [req.auth.orgId, lr.student_id, account.id, lr.schedule_id, req.auth.userId],
+              );
+            }
+          }
           const exists = await tx.query<any>(
-            `select id from makeup_lesson where org_id=$1 and student_id=$2 and status in ('pending','scheduled') limit 1`,
-            [req.auth.orgId, lr.student_id],
+            `select id from makeup_lesson where org_id=$1 and student_id=$2 and schedule_id=$3 and status in ('pending','scheduled') limit 1`,
+            [req.auth.orgId, lr.student_id, lr.schedule_id],
           );
           if (!exists[0]) {
             await tx.query(
@@ -788,23 +993,47 @@ export function registerExtendedOpsRoutes(app: FastifyInstance) {
   });
 
   app.post('/api/ops/approvals/:id/decide', { preHandler: app.authenticate }, async (req) => {
-    guard(req.auth, 'org:manage');
     const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
-    const body = z.object({ approve: z.boolean() }).parse(req.body ?? {});
+    const body = z.object({ approve: z.boolean(), note: z.string().max(200).optional() }).parse(req.body ?? {});
     const rows = await query<any>(`select * from approval_request where org_id=$1 and id=$2`, [req.auth.orgId, id]);
     const a = rows[0];
     if (!a) throw new NotFoundError('审批单不存在');
     if (!['pending_campus', 'pending_group'].includes(a.status)) throw new ConflictError('该审批已结束');
+
+    const isPrincipal = ['admin', 'principal'].includes(req.auth.roleKey);
+    const campusOk = isPrincipal && (req.auth.scope === 'org' || (req.auth.scope === 'campus' && req.auth.campusIds.includes(a.campus_id)));
+    const groupOk = isPrincipal && req.auth.scope === 'org';
+    if (a.status === 'pending_campus' && !campusOk) {
+      throw new ForbiddenError('SCOPE_DENIED', '只有本校区的校长/管理员可以一级审批');
+    }
+    if (a.status === 'pending_group' && !groupOk) {
+      throw new ForbiddenError('SCOPE_DENIED', '集团终审只能由全机构范围的管理员/校长操作，不能越级');
+    }
+
     const next = body.approve ? (a.status === 'pending_campus' ? 'pending_group' : 'approved') : 'rejected';
-    await query(
-      `update approval_request set status=$1,
-         campus_approved_by=case when $1='pending_group' then $2 else campus_approved_by end,
-         group_approved_by=case when $1='approved' then $2 else group_approved_by end
-       where id=$3`,
-      [next, req.auth.userId, id],
-    );
-    await log(req, 'ops.approval.decide', 'finance', id, { status: next, type: a.rtype });
-    return { ok: true, id, status: next };
+    const effect = await withTx(async (tx) => {
+      await tx.query(
+        `update approval_request set status=$1,
+           campus_approved_by=case when $1='pending_group' then $2 else campus_approved_by end,
+           group_approved_by=case when $1='approved' then $2 else group_approved_by end,
+           note=coalesce($4, note)
+         where id=$3`,
+        [next, req.auth.userId, id, body.note ?? null],
+      );
+      if (next === 'approved') return applyApprovalEffect(tx, req.auth, a);
+      return { applied: false, reason: '审批被驳回' };
+    });
+    await log(req, 'ops.approval.decide', 'finance', id, { status: next, type: a.rtype, applied: next === 'approved', effect });
+    if (next === 'approved' && effect.applied) {
+      await recordChange({
+        auth: req.auth,
+        entityType: 'approval_request',
+        entityId: id,
+        action: `execute_${a.rtype}`,
+        after: { effect, approver: req.auth.userId },
+      });
+    }
+    return { ok: true, id, status: next, applied: next === 'approved', effect };
   });
 
   // ============================================================ 平台设置 / 开放生态

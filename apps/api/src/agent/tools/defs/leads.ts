@@ -17,7 +17,7 @@ import {
 import { getMember } from '../../../modules/members/repository';
 import { pickCampusId } from '../helpers';
 import { Params, scopeFragment } from '../../../shared/scope-sql';
-import { formatDateTime } from '../../../shared/text';
+import { formatDateTime, cleanFollowupText } from '../../../shared/text';
 import type { AuthContext } from '../../../shared/permissions';
 
 const search: ToolDefinition = {
@@ -268,10 +268,11 @@ const followup: ToolDefinition = {
   async handler(ctx, args) {
     const data = await getLead(ctx.tx, ctx.auth, args.leadId);
     if (!data) throw new ForbiddenError('SCOPE_DENIED', '这条线索不在你的数据范围内');
+    const cleaned = cleanFollowupText(args.content);
     await ctx.tx.query(
-      `insert into lead_followup (org_id, lead_id, user_id, channel, content, next_action_at)
-       values ($1,$2,$3,$4,$5,$6)`,
-      [ctx.auth.orgId, args.leadId, ctx.auth.userId, args.channel ?? 'chat', args.content, args.nextFollowAt ?? null],
+      `insert into lead_followup (org_id, lead_id, user_id, channel, content, content_raw, next_action_at)
+       values ($1,$2,$3,$4,$5,$6,$7)`,
+      [ctx.auth.orgId, args.leadId, ctx.auth.userId, args.channel ?? 'chat', cleaned, args.content, args.nextFollowAt ?? null],
     );
     const nextStatus = args.status ?? (data.lead.status === 'new' ? 'contacted' : data.lead.status);
     await ctx.tx.query(
@@ -285,7 +286,7 @@ const followup: ToolDefinition = {
     const lead = refreshed?.lead ?? data.lead;
     const time = args.nextFollowAt ? `，下次跟进 ${formatDateTime(args.nextFollowAt)}` : '';
     return outcome(
-      `已记录${lead.student_name}的跟进：${args.content}${time}。`,
+      `已记录${lead.student_name}的跟进：${cleaned}${time}。`,
       [leadProfileCard(lead, refreshed?.profile ?? null, refreshed?.followups ?? [])],
       'lead',
       [t('lead_followup', 1, 'write'), t('lead', 1, 'write')],

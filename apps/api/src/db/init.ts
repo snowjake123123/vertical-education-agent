@@ -19,6 +19,23 @@ export async function seedDemo(): Promise<void> {
   await exec(fs.readFileSync(SEED_FILE, 'utf8'));
 }
 
+async function postSeedBackfill(): Promise<void> {
+  // 演示/存量数据补齐：收款班级快照与当前班级归属（幂等）
+  await exec(`
+    update payment p set class_group_id = s.class_group_id
+      from student s
+      where p.student_id = s.id and p.class_group_id is null and s.class_group_id is not null;
+
+    insert into student_class_history (org_id, student_id, class_group_id, started_at)
+    select s.org_id, s.id, s.class_group_id, coalesce(s.enrolled_at::timestamptz, s.created_at)
+    from student s
+    where s.class_group_id is not null
+      and not exists (
+        select 1 from student_class_history h where h.student_id = s.id and h.ended_at is null
+      );
+  `);
+}
+
 export async function initAll(): Promise<void> {
   await initDb();
   const rows = await query<{ exists: boolean }>(
@@ -27,10 +44,12 @@ export async function initAll(): Promise<void> {
   if (!rows[0]?.exists) await resetSchema();
   await exec(fs.readFileSync(UPGRADE_FILE, 'utf8'));
   await seedDemo();
+  await postSeedBackfill();
 }
 
 export async function resetDemo(): Promise<void> {
   await resetSchema();
   await exec(fs.readFileSync(UPGRADE_FILE, 'utf8'));
   await seedDemo();
+  await postSeedBackfill();
 }

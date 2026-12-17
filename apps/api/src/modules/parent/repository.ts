@@ -20,7 +20,8 @@ export interface ParentOverview {
 }
 
 /** 家长端聚合：只返回 parent_user_id = 当前用户 的孩子数据 */
-export async function parentOverview(auth: AuthContext): Promise<ParentOverview> {
+export async function parentOverview(auth: AuthContext, studentId?: string | null): Promise<ParentOverview> {
+  const sid = studentId ?? null;
   const children = await query<any>(
     `select s.id, s.name, s.gender, s.status, cg.name as class_name, co.name as course_name,
             ca.name as campus_name
@@ -28,8 +29,8 @@ export async function parentOverview(auth: AuthContext): Promise<ParentOverview>
      left join class_group cg on cg.id = s.class_group_id
      left join course co on co.id = cg.course_id
      left join campus ca on ca.id = s.campus_id
-     where s.org_id = $1 and s.parent_user_id = $2 order by s.created_at`,
-    [auth.orgId, auth.userId],
+     where s.org_id = $1 and s.parent_user_id = $2 and ($3::uuid is null or s.id = $3) order by s.created_at`,
+    [auth.orgId, auth.userId, sid],
   );
   if (!children.length) {
     return {
@@ -60,9 +61,10 @@ export async function parentOverview(auth: AuthContext): Promise<ParentOverview>
      left join app_user te on te.id = cs.teacher_id
      where cs.org_id = $1 and cs.class_group_id in (
        select s.class_group_id from student s where s.parent_user_id = $2 and s.class_group_id is not null
-     ) and cs.start_at >= current_date - 1 and cs.status <> 'cancelled'
+     ) and ($3::uuid is null or cs.class_group_id in (select class_group_id from student where id = $3))
+       and cs.start_at >= current_date - 1 and cs.status <> 'cancelled'
      order by cs.start_at asc limit 20`,
-    [auth.orgId, auth.userId],
+    [auth.orgId, auth.userId, sid],
   );
 
   const attendance = await query<any>(
@@ -72,9 +74,9 @@ export async function parentOverview(auth: AuthContext): Promise<ParentOverview>
      join student s on s.id = a.student_id
      join class_group cg on cg.id = a.class_group_id
      join course co on co.id = cg.course_id
-     where a.org_id = $1 and s.parent_user_id = $2
+     where a.org_id = $1 and s.parent_user_id = $2 and ($3::uuid is null or s.id = $3)
      order by a.class_date desc limit 30`,
-    [auth.orgId, auth.userId],
+    [auth.orgId, auth.userId, sid],
   );
 
   const lessons = await query<any>(
@@ -86,8 +88,8 @@ export async function parentOverview(auth: AuthContext): Promise<ParentOverview>
      join student s on s.id = sc.student_id
      join course co on co.id = sc.course_id
      left join class_group cg on cg.id = sc.class_group_id
-     where sc.org_id = $1 and s.parent_user_id = $2 order by s.name, co.name`,
-    [auth.orgId, auth.userId],
+     where sc.org_id = $1 and s.parent_user_id = $2 and ($3::uuid is null or s.id = $3) order by s.name, co.name`,
+    [auth.orgId, auth.userId, sid],
   );
 
   const comments = await query<any>(
@@ -95,9 +97,9 @@ export async function parentOverview(auth: AuthContext): Promise<ParentOverview>
      from student_comment c
      join student s on s.id = c.student_id
      left join app_user te on te.id = c.teacher_id
-     where c.org_id = $1 and s.parent_user_id = $2 and c.visible_to_parent = true
+     where c.org_id = $1 and s.parent_user_id = $2 and ($3::uuid is null or s.id = $3) and c.visible_to_parent = true
      order by c.created_at desc limit 20`,
-    [auth.orgId, auth.userId],
+    [auth.orgId, auth.userId, sid],
   );
 
   const notifications = await query<any>(
@@ -110,8 +112,8 @@ export async function parentOverview(auth: AuthContext): Promise<ParentOverview>
     `select b.id, b.title, b.amount_due, b.amount_paid, b.status,
             to_char(b.due_date,'YYYY-MM-DD') as due_date, s.name as student_name
      from finance_bill b join student s on s.id = b.student_id
-     where b.org_id = $1 and s.parent_user_id = $2 order by b.due_date asc nulls last`,
-    [auth.orgId, auth.userId],
+     where b.org_id = $1 and s.parent_user_id = $2 and ($3::uuid is null or s.id = $3) order by b.due_date asc nulls last`,
+    [auth.orgId, auth.userId, sid],
   );
 
   const payments = await query<any>(
@@ -119,8 +121,8 @@ export async function parentOverview(auth: AuthContext): Promise<ParentOverview>
             s.name as student_name
      from payment p join student s on s.id = p.student_id
      left join finance_bill b on b.id = p.bill_id
-     where p.org_id = $1 and s.parent_user_id = $2 order by p.paid_at desc limit 30`,
-    [auth.orgId, auth.userId],
+     where p.org_id = $1 and s.parent_user_id = $2 and ($3::uuid is null or s.id = $3) order by p.paid_at desc limit 30`,
+    [auth.orgId, auth.userId, sid],
   );
 
   const contracts = await query<any>(
@@ -128,8 +130,8 @@ export async function parentOverview(auth: AuthContext): Promise<ParentOverview>
             to_char(c.start_date,'YYYY-MM-DD') as start_date, to_char(c.end_date,'YYYY-MM-DD') as end_date,
             c.status, c.signed_at, c.signed_by, s.name as student_name
      from student_contract c join student s on s.id = c.student_id
-     where c.org_id = $1 and s.parent_user_id = $2 order by c.end_date asc`,
-    [auth.orgId, auth.userId],
+     where c.org_id = $1 and s.parent_user_id = $2 and ($3::uuid is null or s.id = $3) order by c.end_date asc`,
+    [auth.orgId, auth.userId, sid],
   );
 
   const homework = await query<any>(
@@ -139,37 +141,38 @@ export async function parentOverview(auth: AuthContext): Promise<ParentOverview>
      from homework h
      where h.org_id=$1 and h.class_group_id in (
        select class_group_id from student where parent_user_id=$2 and class_group_id is not null
-     ) order by h.created_at desc limit 20`,
-    [auth.orgId, auth.userId],
+     ) and ($3::uuid is null or h.class_group_id in (select class_group_id from student where id = $3))
+     order by h.created_at desc limit 20`,
+    [auth.orgId, auth.userId, sid],
   );
 
   const messages = await query<any>(
     `select m.id, m.direction, m.content, m.status, m.created_at, s.name as student_name
      from parent_message m join student s on s.id=m.student_id
-     where m.org_id=$1 and s.parent_user_id=$2 order by m.created_at asc limit 50`,
-    [auth.orgId, auth.userId],
+     where m.org_id=$1 and s.parent_user_id=$2 and ($3::uuid is null or s.id = $3) order by m.created_at asc limit 50`,
+    [auth.orgId, auth.userId, sid],
   );
 
   const leaves = await query<any>(
     `select l.id, l.reason, l.status, l.created_at, to_char(l.decided_at,'YYYY-MM-DD HH24:MI') as decided_at,
             s.name as student_name
      from leave_request l join student s on s.id=l.student_id
-     where l.org_id=$1 and s.parent_user_id=$2 order by l.created_at desc limit 20`,
-    [auth.orgId, auth.userId],
+     where l.org_id=$1 and s.parent_user_id=$2 and ($3::uuid is null or s.id = $3) order by l.created_at desc limit 20`,
+    [auth.orgId, auth.userId, sid],
   );
 
   const arrivals = await query<any>(
     `select a.id, a.event, a.source, a.occurred_at, s.name as student_name
      from arrival_event a join student s on s.id=a.student_id
-     where a.org_id=$1 and s.parent_user_id=$2 order by a.occurred_at desc limit 20`,
-    [auth.orgId, auth.userId],
+     where a.org_id=$1 and s.parent_user_id=$2 and ($3::uuid is null or s.id = $3) order by a.occurred_at desc limit 20`,
+    [auth.orgId, auth.userId, sid],
   );
 
   const assessments = await query<any>(
     `select a.id, a.title, a.score, a.full_score, a.weak_points, a.report, a.created_at, s.name as student_name
      from assessment a join student s on s.id=a.student_id
-     where a.org_id=$1 and s.parent_user_id=$2 order by a.created_at desc limit 10`,
-    [auth.orgId, auth.userId],
+     where a.org_id=$1 and s.parent_user_id=$2 and ($3::uuid is null or s.id = $3) order by a.created_at desc limit 10`,
+    [auth.orgId, auth.userId, sid],
   );
 
   const reminders: ParentOverview['reminders'] = [];  for (const c of contracts) {

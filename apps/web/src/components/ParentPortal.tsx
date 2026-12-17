@@ -55,6 +55,9 @@ export default function ParentPortal() {
   const [phone, setPhone] = useState('13800138000');
   const [password, setPassword] = useState('Demo123456');
   const [busy, setBusy] = useState(false);
+  const [bindPhone, setBindPhone] = useState('');
+  const [bindName, setBindName] = useState('');
+  const [bindTip, setBindTip] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -112,6 +115,33 @@ export default function ParentPortal() {
     saveAuth(null);
     setAuth(null);
     setData(null);
+  };
+
+  const switchChild = async (studentId: string) => {
+    try {
+      await api.parentPost('active-child', { studentId });
+      await load();
+    } catch (err) {
+      setError((err as Error).message || '切换孩子失败');
+    }
+  };
+
+  const bindChild = async () => {
+    if (!/^1[3-9]\d{9}$/.test(bindPhone) || !bindName.trim()) {
+      setBindTip('请输入家长手机号（11 位）与学员姓名');
+      return;
+    }
+    setBusy(true);
+    setBindTip('');
+    try {
+      const res = await api.parentPost<{ studentName: string }>('children/bind', { phone: bindPhone, name: bindName.trim() });
+      setBindTip(`已绑定 ${res.studentName}（绑定校验使用手机号+姓名，短信验证通道未配置）`);
+      await load();
+    } catch (err) {
+      setBindTip((err as Error).message || '绑定失败');
+    } finally {
+      setBusy(false);
+    }
   };
 
   if (!auth) {
@@ -180,6 +210,22 @@ export default function ParentPortal() {
       </header>
 
       <main className="mx-auto max-w-md px-4 pt-4">
+        {children.length > 1 ? (
+          <div className="mb-3 flex gap-2 overflow-x-auto no-scrollbar">
+            {children.map((c: any) => (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => void switchChild(c.id)}
+                className={`shrink-0 rounded-full border px-3 py-1.5 text-[11.5px] font-medium ${
+                  c.id === child?.id ? 'border-brand-200 bg-brand-50 text-brand-700' : 'border-slate-200 bg-white text-slate-500'
+                }`}
+              >
+                {c.name}
+              </button>
+            ))}
+          </div>
+        ) : null}
         {loading ? <div className="py-16 text-center text-[12px] text-slate-400">加载中…</div> : null}
         {error ? (
           <div className="mb-3 rounded-xl bg-rose-50 px-3 py-2 text-[11.5px] text-rose-600">
@@ -191,9 +237,17 @@ export default function ParentPortal() {
         ) : null}
 
         {!children.length && !loading ? (
-          <div className="rounded-2xl border border-slate-100 bg-white px-4 py-8 text-center">
+          <div className="rounded-2xl border border-slate-100 bg-white px-4 py-6 text-center">
             <p className="text-[12.5px] text-slate-500">当前账号还没有绑定孩子</p>
-            <p className="mt-1 text-[11px] text-slate-400">请联系机构老师，用在读学员的家长手机号绑定账号。</p>
+            <p className="mt-1 text-[11px] text-slate-400">用家长手机号 + 学员姓名即可绑定（短信校验通道未配置）。</p>
+            <div className="mt-4 space-y-2 text-left">
+              <input className="field" placeholder="家长手机号" value={bindPhone} onChange={(e) => setBindPhone(e.target.value)} />
+              <input className="field" placeholder="学员姓名" value={bindName} onChange={(e) => setBindName(e.target.value)} />
+              <button type="button" className="btn-primary w-full !py-2.5" disabled={busy} onClick={() => void bindChild()}>
+                {busy ? '绑定中…' : '绑定孩子'}
+              </button>
+            </div>
+            {bindTip ? <p className="mt-2 text-[11px] text-amber-600">{bindTip}</p> : null}
             <a href="/" className="mt-4 inline-block text-[11.5px] text-brand-600">
               返回机构工作台
             </a>
@@ -426,6 +480,21 @@ export default function ParentPortal() {
                       {c.start_date} ~ {c.end_date} · {c.total_lessons} 课时 · {money(c.total_amount)}
                     </div>
                     {c.signed_by ? <div className="mt-0.5 text-[10px] text-slate-400">签署人：{c.signed_by}</div> : null}
+                    {c.status === 'draft' ? (
+                      <button
+                        type="button"
+                        className="mt-2 rounded-lg bg-brand-600 px-3 py-1.5 text-[10.5px] text-white"
+                        onClick={async () => {
+                          if (!window.confirm(`确认签署《${c.title}》？线上签署将留痕记录签署人。`)) return;
+                          try {
+                            await api.parentPost(`contracts/${c.id}/sign`, {});
+                            await load();
+                          } catch (err) {
+                            setError((err as Error).message);
+                          }
+                        }}
+                      >签署合同</button>
+                    ) : null}
                   </div>
                 ))}
                 {!data?.contracts.length ? <Empty text="暂无合同" /> : null}

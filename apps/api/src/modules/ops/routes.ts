@@ -23,6 +23,11 @@ import {
   PUBLIC_BASE_URL,
 } from './service';
 import { registerExtendedOpsRoutes } from './extended';
+import { registerClosureRoutes } from './closure';
+import { registerB4Routes } from './b4';
+import { registerB5Routes } from './b5';
+import { registerB6Routes } from './b6';
+import { registerB7Routes } from './b7';
 import { EVENT_CATALOG, dispatchEvent, retryDelivery, retryDueDeliveries } from '../push/webhook';
 
 function guard(auth: AuthContext, code: string) {
@@ -81,6 +86,23 @@ const CAMPAIGN_TEMPLATES: Record<string, { headline: string; bullets: string[]; 
 };
 
 export function registerOpsRoutes(app: FastifyInstance) {
+  // /api/ops/* 是经营/教务接口：家长（scope=self）只能走 /api/parent/*
+  app.addHook('onRequest', async (req) => {
+    const url = req.raw.url ?? '';
+    if (!url.startsWith('/api/ops/')) return;
+    const raw = req.headers.authorization;
+    if (!raw || !raw.startsWith('Bearer ')) return;
+    let payload: { scope?: string } | null = null;
+    try {
+      payload = app.jwt.verify(raw.slice(7)) as { scope?: string };
+    } catch {
+      return; // 交给 authenticate 返回 401
+    }
+    if (payload?.scope === 'self') {
+      throw new ForbiddenError('SCOPE_DENIED', '家长账号只能访问本人子女的家长端接口，经营数据接口已隔离');
+    }
+  });
+
   // ============================================================ 公开落地页
   app.get('/api/public/campaigns/:slug', async (req) => {
     const { slug } = z.object({ slug: z.string().min(1).max(80) }).parse(req.params);
@@ -201,41 +223,137 @@ export function registerOpsRoutes(app: FastifyInstance) {
     const body = z
       .object({ token: z.string().min(8), event: z.enum(['arrive', 'leave']).default('arrive'), scheduleId: z.string().uuid().optional() })
       .parse(req.body ?? {});
-    const student = await query<any>(`select id, org_id, name, parent_user_id from student where id=$1 limit 1`, [studentId]);
+    const student = await query<any>(`select id, org_id, name, parent_user_id, class_group_id from student where id=$1 limit 1`, [studentId]);
     if (!student[0] || !verifyCheckinToken(student[0].org_id, studentId, body.token)) {
       throw new ForbiddenError('PERM_DENIED', '签到链接无效');
     }
-    const rows = await query<{ id: string }>(
-      `insert into arrival_event (org_id, student_id, schedule_id, event, source)
-       values ($1,$2,$3,$4,'qr') returning id`,
-      [student[0].org_id, studentId, body.scheduleId ?? null, body.event],
+    const orgId = student[0].org_id;
+
+    // 定位课次：显式传入，否则取本班当天最近一节课
+    let schedule: any = null;
+    if (body.scheduleId) {
+      schedule = (await query<any>(`select * from class_schedule where org_id=$1 and id=$2`, [orgId, body.scheduleId]))[0] ?? null;
+    } else if (student[0].class_group_id) {
+      schedule = (
+        await query<any>(
+          `select * from class_schedule where org_id=$1 and class_group_id=$2 and status='scheduled'
+             and (start_at at time zone 'Asia/Shanghai')::date=(now() at time zone 'Asia/Shanghai')::date
+           order by abs(extract(epoch from (start_at-now()))) limit 1`,
+          [orgId, student[0].class_group_id],
+        )
+      )[0] ?? null;
+    }
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+
+    // 幂等：同一学员/课次/事件/日期只记一次
+    const existed = (
+      await query<any>(
+        `select id from arrival_event where org_id=$1 and student_id=$2 and event=$3
+           and coalesce(schedule_id,'00000000-0000-0000-0000-000000000000')=coalesce($4::uuid,'00000000-0000-0000-0000-000000000000')
+           and (occurred_at at time zone 'Asia/Shanghai')::date=$5::date limit 1`,
+        [orgId, studentId, body.event, schedule?.id ?? null, today],
+      )
+    )[0];
+    if (existed) {
+      return { ok: true, eventId: existed.id, event: body.event, studentName: student[0].name, replayed: true, attendance: 'unchanged' };
+    }
+    const event = await query<{ id: string }>(
+      `insert into arrival_event (org_id, student_id, schedule_id, event, source) values ($1,$2,$3,$4,'qr') returning id`,
+      [orgId, studentId, schedule?.id ?? null, body.event],
     );
+
+    let attendance = 'none';
+    let lessonDeducted = 0;
+    let anomaly: string | null = schedule ? null : 'NO_SCHEDULE';
+    if (body.event === 'arrive' && schedule) {
+      const current = (
+        await query<any>(`select * from class_attendance where class_schedule_id=$1 and student_id=$2`, [schedule.id, studentId])
+      )[0];
+      if (current && ['leave', 'absent'].includes(current.status)) {
+        // 已有请假/缺勤记录不覆盖，交给老师处理，保留异常可追溯
+        anomaly = current.status === 'leave' ? 'LEAVE_CONFLICT' : 'ABSENT_CONFLICT';
+        attendance = current.status;
+      } else if (current) {
+        attendance = current.status;
+      } else {
+        const att = await query<any>(
+          `insert into class_attendance (org_id, campus_id, class_group_id, class_schedule_id, student_id, teacher_id, class_date, status, lesson_units, note, created_by)
+           values ($1,$2,$3,$4,$5,$6,$7::date,'present',1,'扫码签到',$6) returning *`,
+          [orgId, schedule.campus_id, schedule.class_group_id, schedule.id, studentId, schedule.teacher_id, today],
+        );
+        attendance = 'present';
+        const account = (
+          await query<any>(
+            `select * from student_course where org_id=$1 and student_id=$2 and status='active' and remaining_lessons > 0
+               and (expires_at is null or expires_at >= current_date)
+             order by expires_at asc nulls last limit 1`,
+            [orgId, studentId],
+          )
+        )[0];
+        if (account) {
+          const consumed = (
+            await query<any>(`select id from lesson_consumption where org_id=$1 and attendance_id=$2 and lessons > 0 limit 1`, [orgId, att[0].id])
+          )[0];
+          if (!consumed) {
+            await query(
+              `update student_course set used_lessons=used_lessons+1, remaining_lessons=greatest(0, remaining_lessons-1),
+                 status=case when remaining_lessons-1 <= 0 then 'exhausted' else 'active' end, updated_at=now()
+               where id=$1`,
+              [account.id],
+            );
+            await query(
+              `insert into lesson_consumption (org_id, student_id, student_course_id, attendance_id, schedule_id, lessons, type, note, created_by)
+               values ($1,$2,$3,$4,$5,1,'normal','扫码签到扣减课时',$6)`,
+              [orgId, studentId, account.id, att[0].id, schedule.id, schedule.teacher_id],
+            );
+            lessonDeducted = 1;
+          }
+        } else {
+          const expired = (
+            await query<any>(
+              `select id from student_course where org_id=$1 and student_id=$2 and status='active'
+                 and remaining_lessons > 0 and expires_at is not null and expires_at < current_date limit 1`,
+              [orgId, studentId],
+            )
+          )[0];
+          anomaly = expired ? 'LESSON_EXPIRED' : 'NO_LESSON';
+        }
+      }
+    }
+
     if (student[0].parent_user_id) {
       await query(
         `insert into notification (org_id, user_id, kind, title, body, payload, channel, dedupe_key)
-         values ($1,$2,'system',$3,$4,$5,'in_app',$6) on conflict do nothing`,
+         values ($1,$2,'arrival',$3,$4,$5,'in_app',$6) on conflict do nothing`,
         [
-          student[0].org_id,
+          orgId,
           student[0].parent_user_id,
           body.event === 'arrive' ? '孩子已到校' : '孩子已离校',
-          `${student[0].name} ${body.event === 'arrive' ? '已签到' : '已签退'}`,
-          JSON.stringify({ studentId, event: body.event }),
-          `arrival:${rows[0].id}`,
+          `${student[0].name} ${body.event === 'arrive' ? '已签到' : '已签退'}${anomaly ? `（${anomaly}）` : ''}`,
+          JSON.stringify({ studentId, event: body.event, scheduleId: schedule?.id ?? null, anomaly }),
+          `arrival:${event[0].id}`,
         ],
       );
-      // 微信服务通知：未配置小程序 AppID/模板时记录为 simulated，明确标注未真实下发
       await query(
         `insert into wechat_notify_log (org_id, user_id, template, payload, status)
          values ($1,$2,$3,$4,'simulated')`,
+        [orgId, student[0].parent_user_id, body.event === 'arrive' ? 'attendance_arrived' : 'attendance_left', JSON.stringify({ studentId, scheduleId: schedule?.id ?? null, source: 'qr' })],
+      );
+    }
+    if (schedule?.teacher_id) {
+      await query(
+        `insert into notification (org_id, user_id, kind, title, body, payload, channel, dedupe_key)
+         values ($1,$2,'arrival','签到提醒',$3,$4,'in_app',$5) on conflict do nothing`,
         [
-          student[0].org_id,
-          student[0].parent_user_id,
-          body.event === 'arrive' ? 'attendance_arrived' : 'attendance_left',
-          JSON.stringify({ studentId, scheduleId: body.scheduleId ?? null, source: 'qr' }),
+          orgId,
+          schedule.teacher_id,
+          `${student[0].name}已签到${lessonDeducted ? '并扣减 1 课时' : ''}`,
+          JSON.stringify({ studentId, scheduleId: schedule.id, anomaly }),
+          `arrival-teacher:${event[0].id}`,
         ],
       );
     }
-    return { ok: true, eventId: rows[0].id, event: body.event, studentName: student[0].name };
+    return { ok: true, eventId: event[0].id, event: body.event, studentName: student[0].name, attendance, lessonDeducted, anomaly, replayed: false };
   });
 
   // ============================================================ 开放 API
@@ -593,6 +711,13 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
       .parse(req.body ?? {});
     const tpl = CAMPAIGN_TEMPLATES[body.templateKey];
     const slug = body.slug ?? `camp-${crypto.randomBytes(4).toString('hex')}`;
+    // 集团管理员没有 campusIds，必须落到一个真实校区，否则公开报名会因 campus_id 为空 500
+    const campusId =
+      body.campusId ??
+      req.auth.campusIds[0] ??
+      (await query<any>(`select id from campus where org_id=$1 order by created_at limit 1`, [req.auth.orgId]))[0]?.id ??
+      null;
+    if (!campusId) throw new ConflictError('机构下还没有校区，无法创建活动');
     const rows = await query<{ id: string; slug: string }>(
       `insert into campaign (org_id, campus_id, name, slug, template_key, campaign_type, course_id,
          price, original_price, quota, starts_at, ends_at, status, settings, created_by)
@@ -600,7 +725,7 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
        returning id, slug`,
       [
         req.auth.orgId,
-        body.campusId ?? req.auth.campusIds[0] ?? null,
+        body.campusId ?? req.auth.campusIds[0] ?? campusId,
         body.name,
         slug,
         body.templateKey,
@@ -727,18 +852,7 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
     };
   });
 
-  app.post('/api/ops/referrals/settle', { preHandler: app.authenticate }, async (req) => {
-    guard(req.auth, 'finance:create');
-    const { studentId } = z.object({ studentId: z.string().uuid().optional() }).parse(req.body ?? {});
-    const where = studentId ? 'and referrer_student_id=$2' : '';
-    const rows = await query<any>(
-      `update referral set reward_status='settled' where org_id=$1 and reward_status='pending' ${where} returning id, reward_amount`,
-      studentId ? [req.auth.orgId, studentId] : [req.auth.orgId],
-    );
-    const amount = rows.reduce((n, r) => n + Number(r.reward_amount), 0);
-    await log(req, 'ops.referral.settle', 'referral', studentId ?? null, { count: rows.length, amount });
-    return { settled: rows.length, amount };
-  });
+  // 转介绍奖励结算由 B4 的 referral_reward 台账承接（/api/ops/referrals/settle）
 
   // ============================================================ 外呼记录
   app.get('/api/ops/calls', { preHandler: app.authenticate }, async (req) => {
@@ -817,17 +931,51 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
       .object({ status: z.enum(['active', 'paused', 'left']), reason: z.string().max(200).optional() })
       .parse(req.body ?? {});
     const s = await scopedStudent(req.auth, id);
-    await withTx(async (tx) => {
+    const link = await withTx(async (tx) => {
       await tx.query(`update student set status=$1, updated_at=now() where id=$2 and org_id=$3`, [status, id, req.auth.orgId]);
       await tx.query(
         `insert into student_status_log (org_id, student_id, from_status, to_status, reason, created_by)
          values ($1,$2,$3,$4,$5,$6)`,
         [req.auth.orgId, id, s.status, status, reason ?? null, req.auth.userId],
       );
+      if (status === 'left') {
+        // 退学联动：课时冻结/标记、未收款账单关闭、合同终止、班级名单移除
+        const courses = await tx.query<any>(
+          `update student_course set status='expired', updated_at=now()
+           where org_id=$1 and student_id=$2 and status='active' returning id, remaining_lessons`,
+          [req.auth.orgId, id],
+        );
+        const bills = await tx.query<any>(
+          `update finance_bill set status='cancelled', amount_due=amount_paid, updated_at=now()
+           where org_id=$1 and student_id=$2 and status in ('unpaid','partial') returning id`,
+          [req.auth.orgId, id],
+        );
+        const contracts = await tx.query<any>(
+          `update student_contract set status='terminated'
+           where org_id=$1 and student_id=$2 and status in ('draft','signed') returning id`,
+          [req.auth.orgId, id],
+        );
+        // 保留班级归属作为历史记录；点名名单按 status='active' 过滤，退学后自然不在名单
+        await tx.query(`update student set updated_at=now() where id=$1 and org_id=$2`, [id, req.auth.orgId]);
+        await tx.query(
+          `insert into notification (org_id, user_id, kind, title, body, payload, channel, dedupe_key)
+           select $1, parent_user_id, 'withdrawal', '退学办理完成', '退学手续已完成，剩余课时与账单已冻结/关闭',$2,'in_app',$3
+           from student where id=$4 and org_id=$1 and parent_user_id is not null
+           on conflict do nothing`,
+          [req.auth.orgId, JSON.stringify({ studentId: id, reason: reason ?? null }), `withdrawal:${id}`, id],
+        );
+        return {
+          frozenCourses: courses.length,
+          closedBills: bills.length,
+          terminatedContracts: contracts.length,
+          remainingLessons: courses.reduce((n, c) => n + Number(c.remaining_lessons), 0),
+        };
+      }
+      return { frozenCourses: 0, closedBills: 0, terminatedContracts: 0, remainingLessons: 0 };
     });
-    await recordChange({ auth: req.auth, entityType: 'student', entityId: id, action: 'status', before: { status: s.status }, after: { status } });
-    await log(req, 'ops.student.status', 'student', id, { status, reason }, { status: s.status });
-    return { ok: true, studentId: id, status };
+    await recordChange({ auth: req.auth, entityType: 'student', entityId: id, action: 'status', before: { status: s.status }, after: { status, ...link } });
+    await log(req, 'ops.student.status', 'student', id, { status, reason, ...link }, { status: s.status });
+    return { ok: true, studentId: id, status, ...link };
   });
 
   app.post('/api/ops/students/:id/tags', { preHandler: app.authenticate }, async (req) => {
@@ -976,7 +1124,7 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
     );
     let makeupCreated = 0;
     if (body.createMakeup) {
-      const students = await query<any>(`select id from student where org_id=$1 and class_group_id=$2 and status='active'`, [
+      const students = await query<any>(`select id, name, parent_user_id from student where org_id=$1 and class_group_id=$2 and status='active'`, [
         req.auth.orgId,
         sch.class_group_id,
       ]);
@@ -993,7 +1141,27 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
           );
           makeupCreated += 1;
         }
+        if (st.parent_user_id) {
+          await query(
+            `insert into notification (org_id, user_id, kind, title, body, payload, channel, dedupe_key)
+             values ($1,$2,'schedule','课程停课通知',$3,$4,'in_app',$5) on conflict do nothing`,
+            [
+              req.auth.orgId,
+              st.parent_user_id,
+              `${st.name}的课程已停课，将安排补课${body.reason ? `：${body.reason}` : ''}`,
+              JSON.stringify({ scheduleId: id, studentId: st.id, makeup: true }),
+              `schedule-cancel:${id}:${st.id}`,
+            ],
+          );
+        }
       }
+    }
+    if (sch.teacher_id) {
+      await query(
+        `insert into notification (org_id, user_id, kind, title, body, payload, channel, dedupe_key)
+         values ($1,$2,'schedule','课程停课通知',$3,$4,'in_app',$5) on conflict do nothing`,
+        [req.auth.orgId, sch.teacher_id, `你的课程已停课，待补课 ${makeupCreated} 人次`, JSON.stringify({ scheduleId: id }), `schedule-cancel-teacher:${id}`],
+      );
     }
     await recordChange({
       auth: req.auth,
@@ -1031,20 +1199,71 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
     const mk = rows[0];
     if (!mk) throw new NotFoundError('补课记录不存在');
     if (mk.status === 'done') throw new ConflictError('该补课已完成销账');
-    await withTx(async (tx) => {
+    const result = await withTx(async (tx) => {
+      const exists = (
+        await tx.query<any>(
+          `select id from lesson_consumption where org_id=$1 and student_id=$2 and schedule_id=$3 and type='makeup' limit 1`,
+          [req.auth.orgId, mk.student_id, body.scheduleId ?? mk.schedule_id ?? null],
+        )
+      )[0];
+      if (exists) throw new ConflictError('该补课课时已扣减，不能重复销账');
       await tx.query(`update makeup_lesson set status='done', schedule_id=coalesce($1,schedule_id), note=coalesce($2,note), updated_at=now() where id=$3`, [
         body.scheduleId ?? null,
         body.note ?? '补课完成销账',
         id,
       ]);
+      const account = (
+        await tx.query<any>(
+          `select * from student_course where org_id=$1 and student_id=$2 and status='active'
+             and (expires_at is null or expires_at >= current_date)
+           order by expires_at asc nulls last limit 1`,
+          [req.auth.orgId, mk.student_id],
+        )
+      )[0];
+      if (!account) {
+        const expired = (
+          await tx.query<any>(
+            `select id from student_course where org_id=$1 and student_id=$2 and status='active'
+               and expires_at is not null and expires_at < current_date limit 1`,
+            [req.auth.orgId, mk.student_id],
+          )
+        )[0];
+        if (expired) throw new ConflictError('该学员课时已过期，请先办理延期或续费后再销账');
+      }
       await tx.query(
-        `insert into lesson_consumption (org_id, student_id, attendance_id, schedule_id, lessons, type, note, created_by)
-         values ($1,$2,$3,$4,1,'makeup','补课完成销账',$5)`,
-        [req.auth.orgId, mk.student_id, mk.attendance_id, body.scheduleId ?? mk.schedule_id, req.auth.userId],
+        `insert into lesson_consumption (org_id, student_id, student_course_id, attendance_id, schedule_id, lessons, type, note, created_by)
+         values ($1,$2,$3,$4,$5,1,'makeup','补课完成，扣减 1 课时',$6)`,
+        [req.auth.orgId, mk.student_id, account?.id ?? null, mk.attendance_id, body.scheduleId ?? mk.schedule_id, req.auth.userId],
       );
+      if (account) {
+        await tx.query(
+          `update student_course set used_lessons=used_lessons+1, remaining_lessons=greatest(0, remaining_lessons-1),
+             status=case when remaining_lessons-1 <= 0 then 'exhausted' else 'active' end, updated_at=now() where id=$1`,
+          [account.id],
+        );
+      }
+      const stu = (await tx.query<any>(`select name, parent_user_id from student where id=$1 and org_id=$2`, [mk.student_id, req.auth.orgId]))[0];
+      if (stu?.parent_user_id) {
+        await tx.query(
+          `insert into notification (org_id, user_id, kind, title, body, payload, channel, dedupe_key)
+           values ($1,$2,'makeup','补课完成',$3,$4,'in_app',$5) on conflict do nothing`,
+          [req.auth.orgId, stu.parent_user_id, `${stu.name}的补课已完成，扣减 1 课时`, JSON.stringify({ makeupId: id, studentId: mk.student_id }), `makeup-done:${id}`],
+        );
+      }
+      const teacher = mk.schedule_id
+        ? (await tx.query<any>(`select teacher_id from class_schedule where id=$1`, [mk.schedule_id]))[0]?.teacher_id
+        : null;
+      if (teacher) {
+        await tx.query(
+          `insert into notification (org_id, user_id, kind, title, body, payload, channel, dedupe_key)
+           values ($1,$2,'makeup','补课完成销账',$3,$4,'in_app',$5) on conflict do nothing`,
+          [req.auth.orgId, teacher, `${stu?.name ?? '学员'}的补课已销账`, JSON.stringify({ makeupId: id }), `makeup-done-teacher:${id}`],
+        );
+      }
+      return { accountId: account?.id ?? null, studentName: stu?.name ?? null };
     });
-    await log(req, 'ops.makeup.complete', 'makeup', id, { studentId: mk.student_id, note: body.note ?? null });
-    return { ok: true, makeupId: id, status: 'done', studentId: mk.student_id };
+    await log(req, 'ops.makeup.complete', 'makeup', id, { studentId: mk.student_id, note: body.note ?? null, ...result });
+    return { ok: true, makeupId: id, status: 'done', studentId: mk.student_id, lessonDeducted: 1, ...result };
   });
 
   // ============================================================ 成长报告 / 分享海报
@@ -1545,4 +1764,9 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:12px;font-size:1
   });
 
   registerExtendedOpsRoutes(app);
+  registerClosureRoutes(app);
+  registerB4Routes(app);
+  registerB5Routes(app);
+  registerB6Routes(app);
+  registerB7Routes(app);
 }
